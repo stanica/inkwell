@@ -1,0 +1,112 @@
+#!/bin/sh
+# engine: Firefox itself, for the Firefox app. It lives in its own Alpine
+# root under the app's folder, apart from Inkwell's packages, so deleting it
+# can't touch them. The packages come from Alpine's repositories, which apk
+# checks against the keys Inkwell already has.
+# Usage: engine install   downloads Firefox, or updates it
+#        engine mount     gets the root ready for Firefox to run
+#        engine umount
+#        engine remove    deletes Firefox, its settings, logins and history
+D=/usr/local/apps/firefox
+R=$D/root
+NEED=480 # MB free while installing
+
+mounted() { grep -q " $R/" /proc/mounts; }
+unmount() {
+    for m in dev/shm proc; do
+        grep -q " $R/$m " /proc/mounts && { umount $R/$m || umount -l $R/$m; }
+    done
+    ! mounted
+}
+# Our window in place of Firefox's, with the defaults Firefox ships with taken
+# from its archive. Made again whenever either has changed.
+window() {
+    W=$R/usr/share/inkwell-firefox
+    cat $R/usr/lib/firefox-esr/application.ini $D/window/* $D/engine 2>/dev/null | cmp -s - $W/made-from 2>/dev/null && return 0
+    rm -rf $W
+    mkdir -p $W/chrome/content
+    cp $R/usr/lib/firefox-esr/application.ini $W/
+    cp $D/window/* $W/chrome/content/
+    cat > $W/chrome.manifest <<'END'
+content inkwell chrome/content/
+category webextension-modules inkwell chrome://inkwell/content/ext-modules.json
+category webextension-scripts c-inkwell chrome://inkwell/content/ext-parent.js
+category webextension-scripts-addon inkwell chrome://inkwell/content/ext-child.js
+END
+    python3 -I - $R/usr/lib/firefox-esr/browser/omni.ja $W <<'END' || return 1
+import re, sys, zipfile
+z = zipfile.ZipFile(sys.argv[1])
+want = re.compile(r"defaults/(preferences/firefox[a-z-]*\.js|permissions|settings/(last_modified\.json|(blocklists|security-state)/.+))$")
+names = [n for n in z.namelist() if want.match(n) and ".." not in n]
+z.extractall(sys.argv[2], names)
+with open(sys.argv[2] + "/chrome/content/tabs.json", "wb") as f:
+    f.write(z.read("chrome/browser/content/browser/schemas/tabs.json"))
+sys.exit("defaults/preferences/firefox.js" not in names)
+END
+    # uBlock Origin would hold every page back until its lists are in memory,
+    # which takes this processor long, and keeps a quick copy of them only
+    # after a while. The rules that hide empty ad boxes on any site are left
+    # out, as it does itself on phones: they need the most memory.
+    # Newer lists come with its own updates: building them takes minutes.
+    mkdir -p $R/usr/lib/mozilla/managed-storage
+    cat > $R/usr/lib/mozilla/managed-storage/uBlock0@raymondhill.net.json <<'END'
+{"name": "uBlock0@raymondhill.net", "description": "For the Kindle", "type": "storage", "data": {
+"userSettings": [["suspendUntilListsAreLoaded", "false"], ["ignoreGenericCosmeticFilters", "true"],
+["autoUpdate", "false"]], "advancedSettings": [["selfieDelayInSeconds", "5"]]}}
+END
+    chmod -R a+rX $W $R/usr/lib/mozilla
+    cat $W/application.ini $D/window/* $D/engine > $W/made-from
+}
+fail() { echo "ERROR $*"; exit 1; }
+
+case "$1" in
+install)
+    unmount || fail "Firefox is still running"
+    [ -x $R/usr/bin/firefox-esr ] || {
+        free=$(df -m / | awk 'NR > 1 { f = $(NF - 2) } END { print f }')
+        [ "$free" -ge $NEED ] || fail "It needs $NEED MB free, and there is $free MB"
+        mkdir -p $R/etc/apk $R/dev/shm $R/proc $R/home/firefox
+        cp -r /etc/apk/keys $R/etc/apk/
+    }
+    cp /etc/apk/repositories $R/etc/apk/
+    [ -d $R/lib/apk/db ] || init=--initdb
+    log=$(mktemp)
+    # An upgrade too, so running it again brings security fixes.
+    { apk --root $R $init --no-cache --no-progress add -u alpine-baselayout busybox ca-certificates font-dejavu \
+        font-liberation firefox-esr 2>&1; echo "rc=$?"; } | tee $log
+    grep -q '^rc=0$' $log; ok=$?
+    rm -f $log
+    [ $ok = 0 ] || fail "The download didn't finish"
+    grep -q '^firefox:' $R/etc/passwd || {
+        echo 'firefox:x:1000:1000::/home/firefox:/bin/false' >> $R/etc/passwd
+        echo 'firefox:x:1000:' >> $R/etc/group
+    }
+    for n in "null 3" "zero 5" "full 7" "random 8" "urandom 9"; do
+        set -- $n
+        [ -c $R/dev/$1 ] || { rm -f $R/dev/$1; mknod -m 666 $R/dev/$1 c 1 $2; }
+    done
+    # Not -R: that would follow links Firefox's user left in there.
+    chown 1000:1000 $R/home/firefox
+    chmod 700 $R/home/firefox
+    sync
+    echo DONE
+    ;;
+mount)
+    [ -x $R/usr/bin/firefox-esr ] || exit 1
+    unmount
+    window || exit 1
+    cp /etc/resolv.conf $R/etc/resolv.conf
+    [ -e /etc/localtime ] && cp -L /etc/localtime $R/etc/localtime
+    mount -t proc -o nosuid,nodev,noexec none $R/proc &&
+        mount -t tmpfs -o nosuid,nodev,size=96m,mode=1777 none $R/dev/shm
+    ;;
+umount) unmount ;;
+remove)
+    # rm would follow a mount into the running system: never with one there.
+    unmount || fail "Firefox is still running"
+    rm -rf $R
+    sync
+    echo DONE
+    ;;
+*) echo "usage: engine install|mount|umount|remove" >&2; exit 2 ;;
+esac
