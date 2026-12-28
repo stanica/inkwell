@@ -3,14 +3,19 @@
  * behind it without a screen, in a window of our own (see window/) that takes
  * orders over a socket: open this address, tap here, scroll there, and hand
  * back a picture of it.
- * Firefox lives in its own root under the app's folder (see engine) and runs
- * there as an ordinary user, because this kernel has no seccomp for the
- * sandbox it normally keeps web pages in. */
+ * Firefox lives in a file of its own on the drive (see engine). This kernel
+ * has neither seccomp nor namespaces, so the sandbox Firefox normally keeps
+ * web pages in is off. In its place all of Firefox runs as an ordinary user
+ * with no way to gain rights, in a root with nothing but itself in it, five
+ * harmless devices and the few parts of /proc it reads. */
 #include "ui.h"
 #include <grp.h>
+#include <dirent.h>
 #include <signal.h>
 #include <stdarg.h>
+#include <sys/resource.h>
 #include <sys/file.h>
+#include <sys/mount.h>
 #include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/un.h>
@@ -18,13 +23,17 @@
 #include <time.h>
 
 #define APP "/usr/local/apps/firefox"
-#define ROOT APP "/root"
+#define ROOT "/run/firefox"
 #define ENGINE APP "/engine"
-#define RECENT APP "/recent"
-#define ZOOM APP "/zoom"
-#define SETTINGS APP "/settings"
+#define DRIVE "/mnt/us/firefox"
+#define IMAGE DRIVE "/firefox.img"
+#define VERSION1 APP "/root/usr/bin/firefox-esr"
+#define RECENT DRIVE "/recent"
+#define ZOOM DRIVE "/zoom"
+#define SETTINGS DRIVE "/settings"
 #define FRAME ROOT "/dev/shm/page.raw"
-#define SOCKET ROOT "/run/inkwell.sock"
+#define SHARED "/run/firefox-app" /* its /run */
+#define SOCKET SHARED "/inkwell.sock"
 #define FF_ID 1000
 #define TOP_H 150
 #define VIEW_H (H - TOP_H)
@@ -111,12 +120,41 @@ static void hurry(int on) {
     set_governor(on ? "performance" : usual);
 }
 
+/* Leaves Firefox the parts of /proc it reads, read-only: its own processes
+ * and a few numbers about the machine. Some Kindle drivers have files there
+ * that anyone may write to, and others tell its serial number. */
+static int restrict_proc(void) {
+    static const char *const keep[] = {"cpuinfo", "filesystems", "loadavg", "meminfo", "stat", "uptime", "version"};
+    static const char none[] = "/run/firefox-none", empty[] = "/run/firefox-empty";
+    const unsigned long quiet = MS_NOSUID | MS_NODEV | MS_NOEXEC;
+    int fd = open(none, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0);
+    if (fd < 0) return -1;
+    close(fd);
+    mkdir(empty, 0555);
+    DIR *d = opendir(ROOT "/proc");
+    int bad = !d;
+    for (struct dirent *e; d && (e = readdir(d));) {
+        char path[300];
+        struct stat st;
+        int kept = e->d_name[0] == '.' || (e->d_name[0] >= '0' && e->d_name[0] <= '9');
+        for (unsigned i = 0; i < sizeof keep / sizeof *keep; i++) kept |= !strcmp(e->d_name, keep[i]);
+        snprintf(path, sizeof path, ROOT "/proc/%s", e->d_name);
+        /* A link only leads to what is left. */
+        if (kept || lstat(path, &st) || S_ISLNK(st.st_mode)) continue;
+        bad |= mount(S_ISDIR(st.st_mode) ? empty : none, path, 0, MS_BIND, 0) != 0;
+    }
+    if (d) closedir(d);
+    return bad || mount(0, ROOT "/proc", 0, MS_REMOUNT | MS_BIND | MS_RDONLY | quiet, 0) ? -1 : 0;
+}
+
 static void firefox_exec(const char *prefs, int n) {
     setpgid(0, 0);
     int fd = open("/proc/self/oom_score_adj", O_WRONLY);
     if (fd >= 0) { if (write(fd, "600", 3) < 0) {} close(fd); }
-    if (chroot(ROOT) || chdir("/home/firefox") || setgroups(0, 0) || setgid(FF_ID) || setuid(FF_ID)) _exit(126);
-    prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
+    for (int cap = 0; cap < 64; cap++) prctl(PR_CAPBSET_DROP, cap, 0, 0, 0);
+    setrlimit(RLIMIT_CORE, &(struct rlimit){0, 0});
+    if (chroot(ROOT) || chdir("/home/firefox") || setgroups(0, 0) || setgid(FF_ID) || setuid(FF_ID) ||
+        prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)) _exit(126);
     prctl(PR_SET_PDEATHSIG, SIGKILL);
     /* Written from in here, as that user: whatever is in its folder can't
      * lead this anywhere else. */
@@ -151,7 +189,7 @@ static void supervise(int in) {
     if (f) { n = fread(prefs, 1, sizeof prefs - 600, f); fclose(f); }
     n += snprintf(prefs + n, sizeof prefs - n, "\nuser_pref(\"" P_TABLE "\", \"%s\");\nuser_pref(\"" P_EXCEPT "\", %s);\n"
                   "user_pref(\"inkwell.ublock\", %s);\n", tracker_lists(), strict ? "false" : "true", ublock ? "true" : "false");
-    if (run(ENGINE, "mount", 0)) _exit(1);
+    if (run(ENGINE, "mount", 0) || restrict_proc()) { run(ENGINE, "umount", 0); _exit(1); }
     pid_t ff = fork();
     if (ff == 0) firefox_exec(prefs, n);
     setpgid(ff, ff);
@@ -201,9 +239,10 @@ static void engine_start(void) {
     int p[2];
     struct sockaddr_un a = {.sun_family = AF_UNIX, .sun_path = SOCKET};
     if (listener >= 0) close(listener);
+    mkdir(SHARED, 0755);
     unlink(SOCKET);
     listener = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
-    if (access(ROOT "/usr/bin/firefox-esr", X_OK) || listener < 0 || bind(listener, (struct sockaddr *)&a, sizeof a) ||
+    if (access(IMAGE, F_OK) || listener < 0 || bind(listener, (struct sockaddr *)&a, sizeof a) ||
         chown(SOCKET, FF_ID, FF_ID) || chmod(SOCKET, 0600) || listen(listener, 1) || pipe(p)) { engine_dead(); return; }
     pid_t pid = fork();
     if (pid == 0) { close(p[1]); if (fork() == 0) supervise(p[0]); _exit(0); }
@@ -796,7 +835,7 @@ static void recent_add(void) {
 
 static rect search_r, set_btn, get_btn;
 
-static int installed(void) { return access(ROOT "/usr/bin/firefox-esr", X_OK) == 0 && access(ROOT "/home/firefox", F_OK) == 0; }
+static int installed(void) { return access(IMAGE, F_OK) == 0; }
 
 static void draw_start(void) {
     cur_url[0] = pending[0] = 0;
@@ -808,7 +847,7 @@ static void draw_start(void) {
         icon_globe(W / 2, 400, 200);
         text_center(&f_serif_bold, 72, W / 2, 540, "Firefox isn't here yet", BLACK);
         text_center(&f_ui, 34, W / 2, 660, "It downloads about 130 MB from Alpine Linux, over Wi-Fi,", 0x40);
-        text_center(&f_ui, 34, W / 2, 710, "and takes up 360 MB. That takes a few minutes.", 0x40);
+        text_center(&f_ui, 34, W / 2, 710, "and takes 800 MB of the drive. That takes a few minutes.", 0x40);
         pill(get_btn = (rect){MARGIN, 800, W - 2 * MARGIN, 110}, "Download Firefox", 1);
         flip();
         return;
@@ -858,7 +897,7 @@ static int engine_gone(void) {
     return ok;
 }
 
-/* Runs engine install or remove, with its progress. */
+/* Runs engine install, move or remove, with its progress. */
 static void engine_job(const char *what, const char *title) {
     char l[400], why[200] = "";
     int p[2], done = 0, shown = -1, n, m;
@@ -985,7 +1024,7 @@ static void settings_page(void) {
             engine_job("install", "Updating Firefox...");
             if (installed()) engine_start();
         } else if (hit(delete_btn, e.x, e.y)) {
-            if (confirm("Delete Firefox", "This frees about 360 MB, and also deletes its logins,", "cookies and recent sites. You can download it again.", "Delete")) {
+            if (confirm("Delete Firefox", "This frees about 800 MB, and also deletes its logins,", "cookies and recent sites. You can download it again.", "Delete")) {
                 engine_job("remove", "Deleting Firefox...");
                 unlink(RECENT);
                 unlink(ZOOM);
@@ -1139,6 +1178,10 @@ int main(void) {
     if (f) { if (fscanf(f, "%lf", &saved) != 1) saved = 0; fclose(f); }
     for (int i = 0; i < NZOOM; i++) if (saved == zooms[i]) zoom = i;
     if ((f = fopen(GOVERNOR, "r"))) { if (fscanf(f, "%31s", usual) != 1) usual[0] = 0; fclose(f); }
+    if (!installed() && access(VERSION1, X_OK) == 0) {
+        draw_start();
+        engine_job("move", "Moving Firefox to the drive...");
+    }
     recent_load();
     settings_load();
     draw_start();

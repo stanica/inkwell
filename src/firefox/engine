@@ -1,22 +1,76 @@
 #!/bin/sh
-# engine: Firefox itself, for the Firefox app. It lives in its own Alpine
-# root under the app's folder, apart from Inkwell's packages, so deleting it
-# can't touch them. The packages come from Alpine's repositories, which apk
-# checks against the keys Inkwell already has.
+# engine: Firefox itself, for the Firefox app. It lives in an Alpine system of
+# its own, in one file on the drive, apart from Inkwell's packages and its
+# image: an Inkwell update or a step back to an earlier one never touches it,
+# and deleting /mnt/us/firefox deletes all of it. The packages come from
+# Alpine's repositories, which apk checks against the keys Inkwell has.
 # Usage: engine install   downloads Firefox, or updates it
-#        engine mount     gets the root ready for Firefox to run
-#        engine umount
+#        engine move      takes over the Firefox that version 1 of the app kept
+#                         inside Inkwell's image
+#        engine mount     gets it ready to run
+#        engine umount    after it has closed
+#        engine close     and closes its file as well
 #        engine remove    deletes Firefox, its settings, logins and history
 D=/usr/local/apps/firefox
-R=$D/root
-NEED=480 # MB free while installing
+HOME_DIR=/mnt/us/firefox
+IMG=$HOME_DIR/firefox.img
+R=/run/firefox         # where the file is opened
+SHARED=/run/firefox-app # the socket to the app, and nothing else
+OLD=$D/root            # version 1
+MB=800
 
-mounted() { grep -q " $R/" /proc/mounts; }
+fail() { echo "ERROR $*"; exit 1; }
+mounted() { grep -q " $1 " /proc/mounts; }
+# The Kindle's own mount opens the file, as inkwell-update does: that one
+# knows its loop devices. There this system is /mnt/own, the drive /mnt/base-us.
+open_file() { # file
+    mounted $R && return 0
+    mkdir -p $R
+    kindle mount -o loop,noatime,nosuid,nodev -t ext3 "/mnt/base-us${1#/mnt/us}" /mnt/own$R
+}
+# The drive can go to a computer over USB: never call it closed while it isn't.
+in_use() { mounted $R || grep -qs "firefox/firefox\.img" /sys/block/loop*/loop/backing_file; }
+inner() { # what is mounted for Firefox inside its file
+    for m in $(awk -v r="$R/" 'index($2, r) == 1 { print $2 }' /proc/mounts | sort -r); do umount $m || umount -l $m; done
+    ! grep -q " $R/" /proc/mounts
+}
 unmount() {
-    for m in dev/shm proc; do
-        grep -q " $R/$m " /proc/mounts && { umount $R/$m || umount -l $R/$m; }
+    inner
+    for try in 1 2 3 4 5 6; do
+        in_use || return 0
+        mounted $R && kindle umount -d /mnt/own$R
+        in_use || return 0
+        sleep 0.5
     done
-    ! mounted
+    return 1
+}
+# The only devices in there. The file itself is opened without any.
+devices() {
+    mount -t tmpfs -o nosuid,noexec,size=64k,mode=755 none $R/dev || return 1
+    for n in "null 3" "zero 5" "full 7" "random 8" "urandom 9"; do
+        set -- $n
+        mknod -m 666 $R/dev/$1 c 1 $2 || return 1
+    done
+    mkdir $R/dev/shm
+}
+# An empty system in a file, under another name until Firefox is in it.
+create() {
+    mkdir -p $HOME_DIR
+    rm -f $IMG.part
+    free=$(df -m /mnt/us | awk 'NR > 1 { f = $(NF - 2) } END { print f }')
+    [ "$free" -ge $((MB + 50)) ] || fail "It needs $((MB + 50)) MB free on the drive, and there is $free MB"
+    for i in 1 2 3 4 5 6 7 8; do
+        dd if=/dev/zero bs=1M count=$((MB / 8)) 2>/dev/null >> $IMG.part || fail "The drive is full"
+        echo "($i/$1)"
+    done
+    kindle mke2fs -q -F -t ext3 -m 0 "/mnt/base-us${IMG#/mnt/us}.part" >/dev/null 2>&1 && open_file $IMG.part ||
+        { rm -f $IMG.part; fail "Couldn't make room on the drive"; }
+}
+finish() { # closes a new file and gives it its name
+    sync
+    unmount || fail "Couldn't close Firefox's file. Restart the Kindle"
+    [ ! -f $IMG.part ] || mv $IMG.part $IMG
+    sync
 }
 # Our window in place of Firefox's, with the defaults Firefox ships with taken
 # from its archive. Made again whenever either has changed.
@@ -57,56 +111,72 @@ END
     chmod -R a+rX $W $R/usr/lib/mozilla
     cat $W/application.ini $D/window/* $D/engine > $W/made-from
 }
-fail() { echo "ERROR $*"; exit 1; }
-
 case "$1" in
 install)
     unmount || fail "Firefox is still running"
-    [ -x $R/usr/bin/firefox-esr ] || {
-        free=$(df -m / | awk 'NR > 1 { f = $(NF - 2) } END { print f }')
-        [ "$free" -ge $NEED ] || fail "It needs $NEED MB free, and there is $free MB"
-        mkdir -p $R/etc/apk $R/dev/shm $R/proc $R/home/firefox
-        cp -r /etc/apk/keys $R/etc/apk/
-    }
+    if [ -f $IMG ]; then open_file $IMG || fail "Couldn't open Firefox's file"; else create 8; fi
+    mkdir -p $R/etc/apk $R/dev $R/proc $R/run $R/home/firefox
+    cp -r /etc/apk/keys $R/etc/apk/
     cp /etc/apk/repositories $R/etc/apk/
     [ -d $R/lib/apk/db ] || init=--initdb
+    devices
     log=$(mktemp)
     # An upgrade too, so running it again brings security fixes.
     { apk --root $R $init --no-cache --no-progress add -u alpine-baselayout busybox ca-certificates font-dejavu \
         font-liberation firefox-esr 2>&1; echo "rc=$?"; } | tee $log
     grep -q '^rc=0$' $log; ok=$?
     rm -f $log
-    [ $ok = 0 ] || fail "The download didn't finish"
+    [ $ok = 0 ] || { unmount; rm -f $IMG.part; fail "The download didn't finish"; }
     grep -q '^firefox:' $R/etc/passwd || {
         echo 'firefox:x:1000:1000::/home/firefox:/bin/false' >> $R/etc/passwd
         echo 'firefox:x:1000:' >> $R/etc/group
     }
-    for n in "null 3" "zero 5" "full 7" "random 8" "urandom 9"; do
-        set -- $n
-        [ -c $R/dev/$1 ] || { rm -f $R/dev/$1; mknod -m 666 $R/dev/$1 c 1 $2; }
-    done
     # Not -R: that would follow links Firefox's user left in there.
     chown 1000:1000 $R/home/firefox
     chmod 700 $R/home/firefox
+    finish
+    echo DONE
+    ;;
+move)
+    [ -x $OLD/usr/bin/firefox-esr ] && [ ! -f $IMG ] || exit 1
+    ! grep -q " $OLD/" /proc/mounts || fail "Firefox is still running"
+    create 9
+    # Its devices stay behind: it gets new ones each time it runs.
+    (cd $OLD && tar -cf - --exclude ./dev --exclude ./proc --exclude ./run .) | tar -xpf - -C $R &&
+        mkdir -p $R/dev $R/proc $R/run && [ -x $R/usr/bin/firefox-esr ] && [ -d $R/home/firefox ] &&
+        [ "$(find $OLD/usr $OLD/home | wc -l)" = "$(find $R/usr $R/home | wc -l)" ] ||
+        { unmount; rm -f $IMG.part; fail "Couldn't move Firefox"; }
+    finish
+    for f in recent settings zoom; do [ ! -f $D/$f ] || mv $D/$f $HOME_DIR/$f; done
+    rm -rf $OLD
     sync
     echo DONE
     ;;
 mount)
-    [ -x $R/usr/bin/firefox-esr ] || exit 1
-    unmount
-    window || exit 1
+    [ -f $IMG ] && [ -d $SHARED ] || exit 1
+    inner && open_file $IMG && [ -x $R/usr/bin/firefox-esr ] && window && devices || exit 1
     cp /etc/resolv.conf $R/etc/resolv.conf
     [ -e /etc/localtime ] && cp -L /etc/localtime $R/etc/localtime
-    mount -t proc -o nosuid,nodev,noexec none $R/proc &&
-        mount -t tmpfs -o nosuid,nodev,size=96m,mode=1777 none $R/dev/shm
+    # hidepid: it sees no process but its own. The app then takes away the
+    # rest of /proc that Firefox has no use for.
+    mount -t proc -o nosuid,nodev,noexec,hidepid=2 none $R/proc &&
+        mount -t tmpfs -o nosuid,nodev,noexec,size=96m,mode=1777 none $R/dev/shm &&
+        mount -o remount,ro,nosuid,noexec $R/dev &&
+        mount -o bind $SHARED $R/run
     ;;
-umount) unmount ;;
+umount)
+    # The file stays open, or the next start would read all of Firefox from
+    # flash again, 14 seconds in place of 6. A restart closes it, as it does
+    # Inkwell's own.
+    inner && sync
+    ;;
+close) unmount ;;
 remove)
     # rm would follow a mount into the running system: never with one there.
-    unmount || fail "Firefox is still running"
-    rm -rf $R
+    unmount && ! grep -q " $OLD/" /proc/mounts || fail "Firefox is still running"
+    rm -rf $HOME_DIR $OLD
     sync
     echo DONE
     ;;
-*) echo "usage: engine install|mount|umount|remove" >&2; exit 2 ;;
+*) echo "usage: engine install|move|mount|umount|close|remove" >&2; exit 2 ;;
 esac
