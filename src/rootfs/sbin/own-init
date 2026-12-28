@@ -129,6 +129,9 @@ bat_status() {
         mv /mnt/us/linux/BOOT_OWN.trying /mnt/us/linux/BOOT_OWN && sync
 ) &
 
+# The Bluetooth app, if it is there and was left on.
+[ ! -x /usr/local/apps/bluetooth/bt ] || /usr/local/apps/bluetooth/bt wake
+
 crashes=0
 while :; do
     started=$(date +%s)
@@ -151,6 +154,7 @@ for f in /run/dropbear.pid /run/wpa_supplicant.pid /run/udhcpc.wlan0.pid; do
 done
 killall udhcpd 2>/dev/null
 ssh-wifi stop
+[ ! -x /usr/local/apps/bluetooth/bt ] || /usr/local/apps/bluetooth/bt sleep
 # A staged update takes the owner's latest settings and apps with it.
 [ -f $U/UPDATE_READY ] && inkwell-update carry
 sync

@@ -298,6 +298,25 @@ static int wlan(const char *arg) {
     return pid > 0 && waitpid(pid, &st, 0) == pid && WIFEXITED(st) && WEXITSTATUS(st) == 0;
 }
 
+/* The Bluetooth app, if it is there, turns Bluetooth off before the Kindle
+ * sleeps ("sleep"), as the chip can't be left on through it, and starts it
+ * again afterwards if it was on ("wake", which returns at once). */
+#ifndef BLUETOOTH
+#define BLUETOOTH "/usr/local/apps/bluetooth/bt"
+#endif
+static void bluetooth(const char *arg) {
+    if (access(BLUETOOTH, X_OK)) return;
+    pid_t pid = fork();
+    if (pid == 0) {
+        int null = open("/dev/null", O_RDWR);
+        dup2(null, 0); dup2(null, 1); dup2(null, 2);
+        for (int fd = 3; fd < 256; fd++) close(fd);
+        execl(BLUETOOTH, "bt", arg, (char *)0);
+        _exit(127);
+    }
+    if (pid > 0) waitpid(pid, 0, 0);
+}
+
 static int stay_awake(void) {
     return (keyfd >= 0 || keyfd2 >= 0) && access(SSH_WIFI_FLAG, F_OK) == 0 && access(SSH_AWAKE_FLAG, F_OK) == 0;
 }
@@ -403,6 +422,7 @@ static void sleep_panel(void) {
     if (!drew) refresh_all();
     else if (awake) refresh(0, H - 110, W, 80, WF_GC16, 0, 1);
     sync();
+    bluetooth("sleep"); /* once the sleep screen is up, as it takes a moment */
     int woke = awake && wait_for_power(AWAKE_SECS * 1000L);
     while (!woke) {
         /* The write returns once the Kindle wakes. The kernel can refuse
@@ -437,6 +457,7 @@ static void sleep_panel(void) {
         sync(); /* what it saved, before the next suspend */
     }
     if (light >= 0 && (f = fopen(SLEEP_LIGHT, "w"))) { fprintf(f, "%d\n", light); fclose(f); }
+    bluetooth("wake");
 }
 
 /* The passcode's hash, when one is set (see lock.h). */

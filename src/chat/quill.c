@@ -200,6 +200,7 @@ int main(int argc, char **argv) {
     (void)argc;
     if (fb_open() || fonts_load()) return 1;
     input_open();
+    want_keys = 1;
     signal(SIGPIPE, SIG_IGN);
     FILE *f = fopen(CONF, "r");
     if (f) { smart = fgetc(f) == 's'; fclose(f); }
@@ -218,9 +219,9 @@ int main(int argc, char **argv) {
     int dirty = 0, chat_dirty = 0;
     for (;;) {
         if (evq_head == evq_tail) {
-            struct pollfd p[4] = {{touchfd, POLLIN, 0}, {keyfd, POLLIN, 0}, {llm_out, POLLIN, 0}, {keyfd2, POLLIN, 0}};
-            int got = poll(p, 4, dirty || chat_dirty ? 500 : 60000);
-            if (got > 0 && (p[0].revents || p[1].revents || p[3].revents)) input_read();
+            struct pollfd p[1 + INPUT_FDS] = {{llm_out, POLLIN, 0}};
+            int got = poll(p, 1 + input_fds(p + 1), dirty ? type_pause_ms() - 100 : chat_dirty ? 500 : 60000);
+            if (got > !!p[0].revents) input_read();
             if (got == 0) idle_check();
         }
         while (llm_out >= 0 && llm_line(lnbuf, sizeof lnbuf)) {
@@ -266,7 +267,9 @@ int main(int argc, char **argv) {
             else kb_down(e.x, e.y);
             continue;
         }
-        if (e.type != EV_TAP) continue;
+        if (e.type == EV_KEYPRESS && e.x == HK_ESC) break;
+        if (e.type != EV_TAP && e.type != EV_KEYPRESS) continue;
+        if (e.type == EV_KEYPRESS) goto typed;
         if (hit(back_btn, e.x, e.y)) { press_forget(); break; }
         if (busy && hit(stop_btn, e.x, e.y)) { press_off(); dprintf(llm_in, "S\n"); continue; }
         if (hit(new_btn, e.x, e.y)) {
@@ -296,7 +299,8 @@ int main(int argc, char **argv) {
             refresh(0, 0, W, FIELD_Y2 + FIELD_H2 + 8, WF_GC16, 0, 0);
             continue;
         }
-        int c = kb_tap(e.x, e.y), len = strlen(input);
+    typed:;
+        int c = e.type == EV_KEYPRESS ? kb_typed(e) : kb_tap(e.x, e.y), len = strlen(input);
         if (c == K_NONE) continue;
         if (c == K_ENTER) {
             if (!len || busy || !ready) continue;
@@ -320,9 +324,10 @@ int main(int argc, char **argv) {
             input[len] = (char)c;
             input[len + 1] = 0;
         }
+        dirty = 1;
+        if (events_waiting()) continue; /* more letters already: draw them together */
         draw_field(input);
         type_frame(0, FIELD_Y2 - 8, W, FIELD_H2 + 16);
-        dirty = 1;
     }
     llm_stop();
     return 0;

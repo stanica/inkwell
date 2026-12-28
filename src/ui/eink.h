@@ -598,6 +598,8 @@ static void touch_load(void) {
 }
 
 
+#include "keyboard.h"
+
 static void input_open(void) {
     for (int n = 0; n < 8; n++) {
         char path[32], name[64] = "";
@@ -616,11 +618,13 @@ static void input_open(void) {
             close(fd);
         }
     }
+    keyboards_open();
 }
 
 /* EV_DOWN when a finger lands, EV_MOVE while it drags, EV_TAP when it lifts
- * (with the position where it landed, plus where it lifted in ux, uy). */
-enum { EV_NONE, EV_TAP, EV_POWER, EV_DOWN, EV_MOVE };
+ * (with the position where it landed, plus where it lifted in ux, uy).
+ * EV_KEYPRESS and EV_KEYBOARD are for apps that set want_keys (keyboard.h). */
+enum { EV_NONE, EV_TAP, EV_POWER, EV_DOWN, EV_MOVE, EV_KEYPRESS, EV_KEYBOARD };
 typedef struct { int type, x, y, ux, uy; } event;
 
 /* Events are queued, because several can arrive while the panel is busy
@@ -644,6 +648,20 @@ static void idle_check(void) {
     if (idle_hook && time(0) - last_input >= IDLE_SECS) { idle_hook(); idle_touch(); }
 }
 
+static void evq_add(event e) {
+    int next = (evq_tail + 1) % EVQ;
+    if (next != evq_head) { evq[evq_tail] = e; evq_tail = next; }
+}
+static int events_waiting(void) { return evq_head != evq_tail; }
+
+static void keypress(int code, int mods) {
+    last_input = time(0);
+    if (want_keys) evq_add((event){EV_KEYPRESS, code, mods, 0, 0});
+}
+static void keyboards_changed(void) {
+    if (want_keys) evq_add((event){EV_KEYBOARD, 0, 0, 0, 0});
+}
+
 static void evq_push(event e) {
     last_input = time(0);
     /* t_x and t_y follow the finger on the panel; apps get canvas points */
@@ -653,8 +671,7 @@ static void evq_push(event e) {
         int previous = (evq_tail + EVQ - 1) % EVQ;
         if (evq[previous].type == EV_MOVE) { evq[previous] = e; return; }
     }
-    int next = (evq_tail + 1) % EVQ;
-    if (next != evq_head) { evq[evq_tail] = e; evq_tail = next; }
+    evq_add(e);
 }
 
 static void input_events(int quiet);
@@ -693,6 +710,7 @@ static void input_events(int quiet) {
     struct input_event ev[64];
     long n;
     if (power_pressed() && !quiet) evq_push((event){EV_POWER, 0, 0, 0, 0});
+    keyboards_read(quiet);
     while (touchfd >= 0 && (n = read(touchfd, ev, sizeof ev)) > 0)
         for (int i = 0; i < n / (long)sizeof *ev; i++) {
             struct input_event *e = &ev[i];
@@ -718,6 +736,15 @@ static void input_events(int quiet) {
         }
 }
 
+/* What to poll for input: the touch panel, the power keys and any keyboard. */
+#define INPUT_FDS (4 + MAX_KEYBOARDS)
+static int input_fds(struct pollfd *p) {
+    int fds[4] = {touchfd, keyfd, keyfd2, hw_watch}, n = 0;
+    for (int i = 0; i < 4; i++) p[n++] = (struct pollfd){fds[i], POLLIN, 0};
+    for (int i = 0; i < MAX_KEYBOARDS; i++) p[n++] = (struct pollfd){hw_kb[i].fd, POLLIN, 0};
+    return n;
+}
+
 /* Waits up to timeout_ms (-1 for ever) for the next event. The time left is
  * measured on the clock, so touches that queue nothing (a resting finger, a
  * drag with want_moves off) can't stretch the timeout. */
@@ -730,8 +757,8 @@ static event input_wait(int timeout_ms) {
         if (left <= 0 && !(first && timeout_ms == 0)) break;
         if (left < 0) left = 0;
         int step = left > 60000 ? 60000 : (int)left;
-        struct pollfd p[3] = {{touchfd, POLLIN, 0}, {keyfd, POLLIN, 0}, {keyfd2, POLLIN, 0}};
-        if (poll(p, 3, step) > 0) { input_read(); continue; }
+        struct pollfd p[INPUT_FDS];
+        if (poll(p, input_fds(p), step) > 0) { input_read(); continue; }
         idle_check();
     }
     if (evq_head == evq_tail) return (event){EV_NONE, 0, 0, 0, 0};
