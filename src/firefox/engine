@@ -72,6 +72,32 @@ finish() { # closes a new file and gives it its name
     [ ! -f $IMG.part ] || mv $IMG.part $IMG
     sync
 }
+# Firefox needs more memory than a Kindle has after a heavy page: the next one
+# then takes minutes, or Firefox stops. While it is open, memory it isn't using
+# is kept compressed, about three to one. Amazon's kernel can do that with two
+# drivers it comes without. Ours are made for one exact kernel, which refuses
+# any other: Firefox then runs without them, as before.
+Z=/sys/block/zram0
+squeeze() {
+    ! grep -q "^/dev/zram0" /proc/swaps || return 0
+    build=$(sed -n '1s/.*-\([0-9]*\)$/\1/p' /proc/1/root/etc/version.txt)
+    [ -f "$D/zram-$build.ko" ] || return 0
+    if [ ! -d $Z ]; then
+        [ -d /sys/module/zsmalloc ] || insmod "$D/zsmalloc-$build.ko" || return 0
+        insmod "$D/zram-$build.ko" num_devices=1 || return 0
+    fi
+    echo 1 > $Z/reset
+    echo lz4 > $Z/comp_algorithm
+    echo 256M > $Z/disksize || return 0
+    for try in 1 2 3 4 5; do [ ! -b /dev/zram0 ] || break; sleep 0.1; done
+    mkswap /dev/zram0 > /dev/null && swapon -p 10 /dev/zram0 && echo 100 > /proc/sys/vm/swappiness
+}
+unsqueeze() {
+    [ -d $Z ] || return 0
+    ! grep -q "^/dev/zram0" /proc/swaps || swapoff /dev/zram0 || return 0
+    echo 60 > /proc/sys/vm/swappiness
+    echo 1 > $Z/reset
+}
 # Our window in place of Firefox's, with the defaults Firefox ships with taken
 # from its archive. Made again whenever either has changed.
 window() {
@@ -155,6 +181,7 @@ move)
 mount)
     [ -f $IMG ] && [ -d $SHARED ] || exit 1
     inner && open_file $IMG && [ -x $R/usr/bin/firefox-esr ] && window && devices || exit 1
+    squeeze 2>/dev/null
     cp /etc/resolv.conf $R/etc/resolv.conf
     [ -e /etc/localtime ] && cp -L /etc/localtime $R/etc/localtime
     # hidepid: it sees no process but its own. The app then takes away the
@@ -168,6 +195,7 @@ umount)
     # The file stays open, or the next start would read all of Firefox from
     # flash again, 14 seconds in place of 6. A restart closes it, as it does
     # Inkwell's own.
+    unsqueeze 2>/dev/null
     inner && sync
     ;;
 close) unmount ;;

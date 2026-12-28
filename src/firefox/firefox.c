@@ -9,6 +9,7 @@
  * with no way to gain rights, in a root with nothing but itself in it, five
  * harmless devices and the few parts of /proc it reads. */
 #include "ui.h"
+#include <sys/mman.h>
 #include <grp.h>
 #include <dirent.h>
 #include <signal.h>
@@ -47,24 +48,25 @@ static const double zooms[] = {1.5, 1.75, 2.0, 2.5, 3.0};
 static int zoom = 2;
 
 /* What the settings page changes. */
-static int strict, ublock;
+static int strict, ublock, light;
 static long keep_awake; /* Firefox has work to finish until then */
 
 static void settings_load(void) {
     char name[32];
     int on;
-    strict = ublock = 0;
+    strict = ublock = light = 0;
     FILE *f = fopen(SETTINGS, "r");
     if (!f) return;
     while (fscanf(f, "%31s %d", name, &on) == 2) {
         if (!strcmp(name, "strict")) strict = on == 1;
         if (!strcmp(name, "ublock")) ublock = on == 1;
+        if (!strcmp(name, "light")) light = on == 1;
     }
     fclose(f);
 }
 static void settings_save(void) {
     FILE *f = save_begin(SETTINGS);
-    if (f) fprintf(f, "strict %d\nublock %d\n", strict, ublock);
+    if (f) fprintf(f, "strict %d\nublock %d\nlight %d\n", strict, ublock, light);
     save_end(f, SETTINGS, 0);
 }
 
@@ -188,7 +190,8 @@ static void supervise(int in) {
     FILE *f = fopen(APP "/user.js", "r");
     if (f) { n = fread(prefs, 1, sizeof prefs - 600, f); fclose(f); }
     n += snprintf(prefs + n, sizeof prefs - n, "\nuser_pref(\"" P_TABLE "\", \"%s\");\nuser_pref(\"" P_EXCEPT "\", %s);\n"
-                  "user_pref(\"inkwell.ublock\", %s);\n", tracker_lists(), strict ? "false" : "true", ublock ? "true" : "false");
+                  "user_pref(\"inkwell.ublock\", %s);\nuser_pref(\"inkwell.light\", %s);\n",
+                  tracker_lists(), strict ? "false" : "true", ublock ? "true" : "false", light ? "true" : "false");
     if (run(ENGINE, "mount", 0) || restrict_proc()) { run(ENGINE, "umount", 0); _exit(1); }
     pid_t ff = fork();
     if (ff == 0) firefox_exec(prefs, n);
@@ -305,9 +308,9 @@ static char *recv_msg(int ms) {
             }
         } else if (in_len > 16) { engine_dead(); return 0; }
         long left = until - mono_ms();
-        struct pollfd p = {sock, POLLIN, 0};
+        struct pollfd p[2] = {{sock, POLLIN, 0}, {touchfd, POLLIN, 0}};
         if (left < 0) left = 0;
-        if (poll(&p, 1, (int)left) <= 0) return 0;
+        if (poll(p, 2, (int)left) <= 0 || !p[0].revents) return 0; /* a finger is seen to at once */
         if (in_cap - in_len < 65536) {
             char *b = realloc(in_buf, in_cap + 131072);
             if (!b) { engine_dead(); return 0; }
@@ -360,21 +363,33 @@ static void sleep_frozen(void) { hurry(0); freeze(); sleep_now(); }
 
 static int gesture(event e);
 static void sharpen(void);
+static char cur_url[2048];
+static int can_back;
+static rect home_btn;
+/* The arrow leaves Firefox only when there is no page to go back to. */
+static int leaves(event e) { return hit(home_btn, e.x, e.y) || (hit(back_btn, e.x, e.y) && !(can_back && cur_url[0] && state == E_READY)); }
 static event late; /* a tap that came while Firefox was busy, for afterwards */
 static long late_ms;
 
-/* While Firefox works, scrolling goes on, and a tap waits its turn. */
+/* While Firefox works, scrolling goes on, and a tap or typing waits its turn. */
 static void pump(void) {
     sharpen();
     input_read();
-    while (evq_head != evq_tail) {
+    for (int n = (evq_tail - evq_head + EVQ) % EVQ; n > 0; n--) {
         event e = evq[evq_head];
         evq_head = (evq_head + 1) % EVQ;
+        if (e.type == EV_KEYPRESS) { evq_add(e); continue; } /* typing waits its turn */
         if (e.type == EV_POWER) { sleep_frozen(); thaw(); }
-        if (e.type == EV_TAP && hit(back_btn, e.x, e.y)) want_exit = 1;
+        if (e.type == EV_TAP && leaves(e)) want_exit = 1;
         else if (!gesture(e) && e.type == EV_TAP) { late = e; late_ms = mono_ms(); }
     }
 }
+
+/* A tap on the page that Firefox hasn't answered yet, and since when: with
+ * little memory left that can take seconds, so the bar says it is busy. */
+static long tap_ms;
+static int tap_waits;
+static void show_bar(void);
 
 /* Sends a command and waits for its answer. The string it returned ("" when
  * it returned something else), or 0 if it failed. Valid until the next. */
@@ -391,6 +406,7 @@ static char *call(const char *cmd, const char *params, int ms) {
         char *m = recv_msg(60), *v;
         if (state == E_DEAD) return 0;
         pump();
+        if (tap_ms && !tap_waits && mono_ms() - tap_ms > 400) { tap_waits = 1; show_bar(); }
         if (!m) continue;
         if (answer(m, id, &v)) {
             last = m;
@@ -423,8 +439,8 @@ static int engine_step(void) {
 
 /* ---- the page --------------------------------------------------------------- */
 
-static char cur_url[2048], cur_title[256], pending[2048];
-static int loading, can_back, field_open;
+static char cur_title[256], pending[2048];
+static int loading, field_open, page_light; /* 1: this page's scripts are off, 2: its site was given them back */
 static char problem[80]; /* why Firefox can't show the page, in its own words */
 static int have_page;
 /* The part of the page held here: STRIP_H rows from strip_y on, in panel
@@ -434,9 +450,9 @@ static unsigned char *grey, *bw;
 static int strip_y, strip_h, page_h, pos;
 static int box_scrolls; /* a box inside the page scrolls instead of the page */
 static int unsynced;    /* Firefox hasn't been told where pos is */
-static int marked;      /* a tap's mark is on the page */
+static int marked, mark_x, mark_y; /* a tap's mark is on the page, and where */
 
-static rect addr_btn, hist_btn, reload_btn, size_btn, enter_btn;
+static rect addr_btn, light_btn, reload_btn, size_btn, enter_btn;
 static const rect none;
 
 static void url_host(const char *url, char *out, int n) {
@@ -453,15 +469,19 @@ static void draw_top(void) {
     ring(cx, cy, 34, 3, BLACK);
     line(cx + 8, cy - 15, cx - 8, cy, 5, BLACK);
     line(cx - 8, cy, cx + 8, cy + 15, 5, BLACK);
-    hist_btn = reload_btn = size_btn = none;
+    home_btn = light_btn = reload_btn = size_btn = none;
     int x = 166, right = W - MARGIN;
     if (can_back && cur_url[0]) {
-        hist_btn = (rect){150, 34, 110, 92};
-        rrect_line(hist_btn.x + 10, hist_btn.y + 6, 90, 80, 24, 3, BLACK);
-        arc(hist_btn.x + 55, hist_btn.y + 50, 20, 4, 3.4f, 7.5f, BLACK);
-        float a[] = {hist_btn.x + 30, hist_btn.y + 38, hist_btn.x + 46, hist_btn.y + 46, hist_btn.x + 30, hist_btn.y + 58};
-        poly_fill(a, 3, BLACK);
-        x = 280;
+        /* the arrow goes back a page now, so a house leads home */
+        home_btn = (rect){130, 34, 98, 92};
+        float hx = home_btn.x + 49;
+        ring(hx, cy, 34, 3, BLACK);
+        line(hx - 19, cy + 1, hx, cy - 17, 4, BLACK);
+        line(hx, cy - 17, hx + 19, cy + 1, 4, BLACK);
+        line(hx - 13, cy - 3, hx - 13, cy + 16, 4, BLACK);
+        line(hx - 13, cy + 16, hx + 13, cy + 16, 4, BLACK);
+        line(hx + 13, cy + 16, hx + 13, cy - 3, 4, BLACK);
+        x = 244;
     }
     if (cur_url[0]) {
         right -= 210;
@@ -480,9 +500,15 @@ static void draw_top(void) {
     }
     addr_btn = (rect){x, 34, right - x, 92};
     rrect_fill(addr_btn.x, addr_btn.y, addr_btn.w, addr_btn.h, 46, 0xE8);
+    if (page_light && cur_url[0]) { /* at the end of the address, for this site's scripts */
+        addr_btn.w -= 140;
+        light_btn = (rect){addr_btn.x + addr_btn.w, 34, 140, 92};
+        rrect_fill(light_btn.x + 6, 52, 116, 56, 28, page_light == 1 ? BLACK : WHITE);
+        text_center(&f_ui_bold, 30, light_btn.x + 64, 62, page_light == 1 ? "Light" : "Full", page_light == 1 ? WHITE : BLACK);
+    }
     char host[256], line_[300], fit[320];
     url_host(cur_url, host, sizeof host);
-    snprintf(line_, sizeof line_, !cur_url[0] ? "Search or type an address" : state != E_READY ? "Starting Firefox..." : loading ? "Loading %s" : "%s", host);
+    snprintf(line_, sizeof line_, !cur_url[0] ? "Search or type an address" : state != E_READY ? "Starting Firefox..." : tap_waits ? "Working..." : loading ? "Loading %s" : "%s", host);
     text_fit(&f_ui_bold, 34, line_, addr_btn.w - 60, fit, sizeof fit);
     text(&f_ui_bold, 34, addr_btn.x + 34, addr_btn.y + 24, fit, cur_url[0] ? BLACK : 0x70);
     fill(MARGIN, TOP_H - 2, W - 2 * MARGIN, 2, BLACK);
@@ -530,6 +556,16 @@ static void paint(const unsigned char *from) {
     }
     if (field_open) pill(enter_btn = (rect){W / 2 - 150, H - 130, 300, 100}, "Enter", 1);
     else enter_btn = none;
+    if (marked) ring(mark_x, mark_y, 26, 5, BLACK);
+}
+
+/* A mark where a tap landed, drawn as the finger lifts, whatever Firefox is
+ * busy with: its answer can take seconds. */
+static void mark(int x, int y) {
+    if (marked && x == mark_x && y == mark_y) return;
+    marked = 1;
+    ring(mark_x = x, mark_y = y, 26, 5, BLACK);
+    refresh(x - 34, y - 34, 68, 68, WF_A2, 0, 0);
 }
 
 static void frame_at(int p) {
@@ -537,6 +573,7 @@ static void frame_at(int p) {
     if (p == pos) return;
     pos = p;
     unsynced = rough = 1;
+    marked = 0;
     wait_last_update();
     paint(bw);
     refresh(0, TOP_H, W, VIEW_H, WF_A2, 0, 0);
@@ -591,7 +628,7 @@ static int gesture(event e) {
     }
     if (e.type != EV_TAP) return 0;
     finger = 0;
-    if (!moved && abs(e.uy - e.y) < 24) return 0; /* a tap */
+    if (!moved && abs(e.uy - e.y) < 24) { if (state == E_READY) mark(e.x, e.y); return 0; } /* a tap */
     if (box_scrolls) { pos = down_y - e.uy; unsynced = 1; } /* how far, not where: see place() */
     else {
         frame_at(down_pos + down_y - e.uy);
@@ -628,6 +665,7 @@ static void draw_problem(void) {
 
 /* Everything again, after another screen covered it. */
 static void draw_all(void) {
+    marked = 0;
     fill(0, 0, W, H, WHITE);
     rough = 0;
     if (have_page && problem[0]) draw_problem();
@@ -647,9 +685,10 @@ static int update_state(void) {
     *title++ = 0;
     *bad++ = 0;
     url++;
-    int l = v[0] == '1', b = back[1] == '1', changed = l != loading || b != can_back;
+    int l = v[0] == '1', b = back[1] == '1', p = back[2] - '0', changed = l != loading || b != can_back || p != page_light;
     loading = l;
     can_back = b;
+    page_light = p == 1 || p == 2 ? p : 0;
     if (strcmp(url, "about:blank") && strcmp(url, cur_url)) { snprintf(cur_url, sizeof cur_url, "%s", url); changed = 1; }
     snprintf(cur_title, sizeof cur_title, "%s", title);
     if (strcmp(bad, problem)) { snprintf(problem, sizeof problem, "%s", bad); changed = 1; }
@@ -758,7 +797,7 @@ static void look(int whole) {
     int w = 0, h = 0, r;
     if (whole) { if (place(0, 0)) return; r = shot(); }
     else { if (place(&w, &h)) return; r = take(w, h, pos); }
-    if (r < 0 || finger || rough) return; /* sharpen() shows it */
+    if (r < 0 || finger || rough || (marked && late.type == EV_TAP)) return; /* sharpen(), or the tap's own look, shows it */
     if (r > 0 || marked || was != page_h) { marked = 0; paint(grey); refresh(0, TOP_H, W, VIEW_H, WF_GC16, 0, 0); }
 }
 
@@ -953,7 +992,7 @@ static int confirm(const char *title, const char *l1, const char *l2, const char
 
 /* ---- settings ------------------------------------------------------------------- */
 
-static rect strict_btn, ublock_btn, update_btn, delete_btn;
+static rect strict_btn, ublock_btn, light_set, update_btn, delete_btn;
 
 static void draw_setting(rect *btn, int y, const char *name, const char *l1, const char *l2, int on) {
     text(&f_serif_bold, 52, MARGIN, y, name, BLACK);
@@ -967,6 +1006,7 @@ static void draw_settings(void) {
     header("Firefox settings");
     draw_setting(&strict_btn, 210, "Strict mode", "Blocks more of what follows you around.", "It breaks some sites.", strict);
     draw_setting(&ublock_btn, 440, "uBlock Origin", "Blocks ads and more trackers, but makes", "Firefox slower on this Kindle.", ublock);
+    draw_setting(&light_set, 670, "Light pages", "Turns off scripts, for speed. If a site needs", "them, tap Light at the top of the page.", light);
     pill(update_btn = (rect){MARGIN, H - 130, bw, 90}, "Update Firefox", 0);
     pill(delete_btn = (rect){MARGIN + bw + 40, H - 130, bw, 90}, "Delete Firefox", 0);
     flip();
@@ -985,6 +1025,11 @@ static void set_strict(void) {
     if (!engine_ready()) return;
     snprintf(arg, sizeof arg, "[[\"" P_TABLE "\",\"%s\"],[\"" P_EXCEPT "\",%s]]", tracker_lists(), strict ? "false" : "true");
     call("prefs", arg, 20000);
+}
+static void set_light(void) {
+    light = !light;
+    settings_save();
+    if (engine_ready()) call("prefs", light ? "[[\"inkwell.light\",true]]" : "[[\"inkwell.light\",false]]", 20000);
 }
 static void set_ublock(void) {
     if (!engine_ready()) { toast("Firefox isn't running"); sleep(2); return; }
@@ -1009,17 +1054,18 @@ static void settings_page(void) {
         if (state == E_CONNECT) engine_step();
         if (e.type == EV_POWER) { sleep_frozen(); continue; }
         if (e.type == EV_DOWN) {
-            rect r[] = {back_btn, strict_btn, ublock_btn, update_btn, delete_btn};
-            for (int i = 0; i < 5; i++) if (hit(r[i], e.x, e.y)) press_on(r[i]);
+            rect r[] = {back_btn, strict_btn, ublock_btn, light_set, update_btn, delete_btn};
+            for (int i = 0; i < 6; i++) if (hit(r[i], e.x, e.y)) press_on(r[i]);
             continue;
         }
         if (e.type != EV_TAP) continue;
-        if (!hit(back_btn, e.x, e.y) && !hit(strict_btn, e.x, e.y) && !hit(ublock_btn, e.x, e.y) &&
+        if (!hit(back_btn, e.x, e.y) && !hit(strict_btn, e.x, e.y) && !hit(ublock_btn, e.x, e.y) && !hit(light_set, e.x, e.y) &&
             !hit(update_btn, e.x, e.y) && !hit(delete_btn, e.x, e.y)) { press_off(); continue; }
         press_forget();
         if (hit(back_btn, e.x, e.y)) return;
         if (hit(strict_btn, e.x, e.y)) set_strict();
         else if (hit(ublock_btn, e.x, e.y)) set_ublock();
+        else if (hit(light_set, e.x, e.y)) set_light();
         else if (hit(update_btn, e.x, e.y)) {
             engine_job("install", "Updating Firefox...");
             if (installed()) engine_start();
@@ -1029,7 +1075,7 @@ static void settings_page(void) {
                 unlink(RECENT);
                 unlink(ZOOM);
                 unlink(SETTINGS);
-                nrecent = strict = ublock = 0;
+                nrecent = strict = ublock = light = 0;
                 zoom = 2;
                 return;
             }
@@ -1049,8 +1095,8 @@ static void url_encode(const char *in, char *out, int n) {
     out[k] = 0;
 }
 
-static void ask_address(void) {
-    char input[512] = "", url[2048], q[1600];
+static void ask_address(int typed) { /* a key that was typed to get here, or 0 */
+    char input[512] = {(char)typed}, url[2048], q[1600];
     kb_enter_label = "Go";
     if (!text_entry("Go to", "Search, or type a web address", input, sizeof input, 0) || !input[0]) {
         if (cur_url[0]) draw_all(); else draw_start();
@@ -1095,19 +1141,25 @@ static void press_enter(void) {
 }
 
 /* A finger on the page at panel point (px, py). */
+/* The end of a tap: the bar shows what it led to. */
+static void tap_done(void) {
+    int show = update_state() | tap_waits;
+    tap_ms = tap_waits = 0;
+    if (show) show_bar();
+    settle();
+}
 static void tap_page(int px, int py) {
     char arg[64], js[1700];
     double z = zooms[zoom];
     int x = (int)(px / z), y = (int)((py - TOP_H) / z);
     snprintf(arg, sizeof arg, "[%d,%d]", x, y);
-    /* a mark where the tap landed, since the answer can take seconds */
-    ring(px, py, 26, 5, BLACK);
-    refresh(px - 34, py - 34, 68, 68, WF_A2, 0, 0);
-    marked = 1;
+    mark(px, py);
     need_wifi();
     field_open = 0;
+    tap_ms = mono_ms();
     char *v = call("options", arg, 20000);
     if (v && *v) {
+        tap_ms = tap_waits = 0;
         int k = choose(v);
         if (k >= 0) { snprintf(arg, sizeof arg, "[%d]", k); call("pick", arg, 20000); }
         draw_all();
@@ -1117,6 +1169,7 @@ static void tap_page(int px, int py) {
     call("tap", arg, 20000);
     v = call("field", arg, 20000);
     if (v && *v) {
+        tap_ms = tap_waits = 0;
         int secret = v[0] == '1', search = 0;
         char label[80] = "", buf[512] = "";
         char *a = strchr(v, '\n'), *b = a ? strchr(a + 1, '\n') : 0, *c = b ? strchr(b + 1, '\n') : 0;
@@ -1139,7 +1192,7 @@ static void tap_page(int px, int py) {
         memset(js, 0, sizeof js);
         draw_all();
     }
-    settle();
+    tap_done();
 }
 
 static void next_size(void) {
@@ -1157,20 +1210,60 @@ static void next_size(void) {
 }
 
 static void press_any(int x, int y) {
-    rect all[] = {back_btn, addr_btn, hist_btn, reload_btn, size_btn, enter_btn};
+    rect all[] = {back_btn, addr_btn, home_btn, light_btn, reload_btn, size_btn, enter_btn};
     rect start[] = {back_btn, addr_btn, search_r, set_btn, get_btn};
-    if (cur_url[0]) { for (int i = 0; i < 6; i++) if (hit(all[i], x, y)) { press_on(all[i]); return; } return; }
+    if (cur_url[0]) { for (int i = 0; i < 7; i++) if (hit(all[i], x, y)) { press_on(all[i]); return; } return; }
     for (int i = 0; i < 5; i++) if (hit(start[i], x, y)) { press_on(start[i]); return; }
     for (int i = 0; installed() && i < nrecent; i++) if (hit(recent[i].r, x, y)) { press_on(recent[i].r); return; }
 }
 
+static void go_back(void) {
+    need_wifi();
+    call("back", "[]", 20000);
+    loading = 1;
+    show_bar();
+    next_look = mono_ms() + 1500;
+}
+static void reload(void) {
+    if (loading) call("stop", "[]", 20000);
+    else { need_wifi(); call("reload", "[]", 20000); loading = 1; next_look = mono_ms() + 3000; }
+    show_bar();
+}
+
+/* Scrolls as a finger would that moved by so many pixels and stopped. */
+static void scroll_by(int by) {
+    int y = TOP_H + VIEW_H / 2;
+    if (gesture((event){EV_DOWN, W / 2, y, W / 2, y})) gesture((event){EV_TAP, W / 2, y, W / 2, y - by});
+}
+
+/* A real keyboard, outside of a text box: the keys a browser has. */
+static void key_typed(int key, int mods) {
+    int ctrl = mods & MOD_CTRL, alt = mods & MOD_ALT;
+    if (!installed()) return;
+    if ((ctrl && (key | 32) == 'l') || key == HK_F1 + 5) { ask_address(0); return; }
+    if (!cur_url[0]) { if (!ctrl && !alt && key > ' ' && key < 127) ask_address(key); return; }
+    if (state != E_READY) return;
+    if ((ctrl && (key | 32) == 'r') || key == HK_F1 + 4) reload();
+    else if (key == HK_BACK || (alt && key == HK_LEFT)) { if (can_back) go_back(); }
+    else if (ctrl || alt) return;
+    else if (key == HK_ENTER) { if (field_open) { press_enter(); draw_all(); settle(); } }
+    else if (key == HK_DOWN) scroll_by(VIEW_H / 4);
+    else if (key == HK_UP) scroll_by(-VIEW_H / 4);
+    else if (key == HK_PGDN || (key == ' ' && !(mods & MOD_SHIFT))) scroll_by(VIEW_H - 100);
+    else if (key == HK_PGUP || key == ' ') scroll_by(100 - VIEW_H);
+    else if (key == HK_HOME) scroll_by(-pos);
+    else if (key == HK_END) scroll_by(page_h - VIEW_H - pos);
+}
+
 int main(void) {
     if (fb_open() || fonts_load()) return 1;
+    mlockall(MCL_CURRENT); /* or a finger waits for this program to be read back in when memory is short */
     grey = malloc((long)W * STRIP_H);
     bw = malloc((long)W * STRIP_H);
     if (!grey || !bw) return 1;
     input_open();
     idle_hook = sleep_frozen;
+    want_keys = 1;
     coalesce_moves = 1;
     signal(SIGPIPE, SIG_IGN);
     FILE *f = fopen(ZOOM, "r");
@@ -1193,7 +1286,7 @@ int main(void) {
         hurry(starting || (state == E_READY && cur_url[0] && loading));
         event e;
         want_moves = have_page && cur_url[0];
-        if (late.type == EV_TAP) { e = late; late.type = EV_NONE; if (mono_ms() - late_ms > 8000) continue; }
+        if (late.type == EV_TAP) { e = late; late.type = EV_NONE; if (mono_ms() - late_ms > 8000) { settle(); continue; } }
         else e = input_wait(finger ? 1000 : rough || busy ? 100 : cur_url[0] && loading && !have_page && state == E_READY ? 500 : frozen || state != E_READY ? -1 : 2000);
         long now = mono_ms();
         sharpen();
@@ -1202,6 +1295,7 @@ int main(void) {
         if (gesture(e)) continue;
         if (e.type == EV_MOVE) continue;
         if (e.type == EV_DOWN) { press_any(e.x, e.y); continue; }
+        if (e.type == EV_KEYPRESS) { key_typed(e.x, e.y); continue; }
         if (e.type == EV_NONE) {
             if (starting) {
                 if (engine_step() && pending[0]) { char u[2048]; snprintf(u, sizeof u, "%s", pending); navigate(u); }
@@ -1230,14 +1324,14 @@ int main(void) {
             continue;
         }
         if (e.type != EV_TAP) continue;
-        if (hit(back_btn, e.x, e.y)) break;
+        if (leaves(e)) break;
         if (!cur_url[0]) {
             press_forget();
             if (hit(get_btn, e.x, e.y)) {
                 engine_job("install", "Downloading Firefox...");
                 draw_start();
                 if (installed()) engine_start();
-            } else if (hit(addr_btn, e.x, e.y) || hit(search_r, e.x, e.y)) { if (installed()) ask_address(); }
+            } else if (hit(addr_btn, e.x, e.y) || hit(search_r, e.x, e.y)) { if (installed()) ask_address(0); }
             else if (hit(set_btn, e.x, e.y)) {
                 settings_page();
                 draw_start();
@@ -1250,24 +1344,26 @@ int main(void) {
             }
             continue;
         }
-        if (hit(addr_btn, e.x, e.y)) { press_forget(); ask_address(); continue; }
+        if (hit(addr_btn, e.x, e.y)) { press_forget(); ask_address(0); continue; }
         if (state != E_READY) {
             press_forget();
             if (hit(reload_btn, e.x, e.y) && state == E_DEAD) { char u[2048]; snprintf(u, sizeof u, "%s", cur_url); navigate(u); }
             continue;
         }
-        if (hit(hist_btn, e.x, e.y)) {
+        if (hit(back_btn, e.x, e.y)) {
+            press_forget();
+            go_back();
+        } else if (hit(reload_btn, e.x, e.y)) {
+            press_forget();
+            reload();
+        } else if (hit(light_btn, e.x, e.y)) {
             press_forget();
             need_wifi();
-            call("back", "[]", 20000);
+            call("full", page_light == 1 ? "[1]" : "[0]", 20000);
+            page_light = 3 - page_light;
             loading = 1;
             show_bar();
             next_look = mono_ms() + 1500;
-        } else if (hit(reload_btn, e.x, e.y)) {
-            press_forget();
-            if (loading) call("stop", "[]", 20000);
-            else { need_wifi(); call("reload", "[]", 20000); loading = 1; next_look = mono_ms() + 3000; }
-            show_bar();
         } else if (hit(size_btn, e.x, e.y)) { press_off(); next_size(); }
         else if (hit(enter_btn, e.x, e.y)) { press_forget(); press_enter(); draw_all(); settle(); }
         else if (e.y >= TOP_H && have_page && !problem[0]) tap_page(e.x, e.y);

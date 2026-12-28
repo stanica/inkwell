@@ -81,22 +81,48 @@ function left() {
 }
 const inPage = (name, args) => page.browsingContext.currentWindowGlobal.getActor("Inkwell").sendQuery(name, args);
 
+/* Light pages: scripts are off, but for the sites someone turned them on for.
+ * That is settled as each page is asked for, redirects too. */
+const LIGHT = "inkwell.light", FULL = "inkwell.full";
+const fullSites = () => Services.prefs.getStringPref(FULL, "").split(" ").filter(Boolean);
+function site(uri) {
+  if (!uri?.schemeIs("http") && !uri?.schemeIs("https")) return "";
+  try { return Services.eTLD.getBaseDomain(uri); } catch (e) { return uri.host; } /* an address in numbers */
+}
+/* 0: the setting is off, or this isn't a site. 1: a light page. 2: a site with its scripts. */
+function light(uri) {
+  const s = Services.prefs.getBoolPref(LIGHT, false) && site(uri);
+  return s ? (fullSites().includes(s) ? 2 : 1) : 0;
+}
+const onRequest = {
+  observe(channel) {
+    const { loadInfo, URI } = channel.QueryInterface(Ci.nsIHttpChannel);
+    if (loadInfo?.externalContentPolicyType !== Ci.nsIContentPolicy.TYPE_DOCUMENT || loadInfo.browsingContext !== page.browsingContext) return;
+    const allow = light(URI) !== 1;
+    if (page.browsingContext.allowJavascript !== allow) page.browsingContext.allowJavascript = allow;
+  },
+};
+
 const commands = {
-  /* Loading, whether there is a page to go back to, address, title, and why
-   * it couldn't be shown. */
+  /* Loading, whether there is a page to go back to and if it is a light one,
+   * address, title, and why it couldn't be shown. */
   state() {
-    if (!left()) return ["1", page.canGoBack ? 1 : 0, leaving.url.slice(0, 2000), "", ""].join("\n");
+    if (!left()) return ["1", (page.canGoBack ? "1" : "0") + light(URL.parse(leaving.url)?.URI), leaving.url.slice(0, 2000), "", ""].join("\n");
     const at = page.browsingContext.currentWindowGlobal?.documentURI?.spec || "";
     const bad = /^about:(neterror|certerror|blocked)\?(?:.*&)?e=([^&]*)/.exec(at);
     return [
       page.webProgress.isLoadingDocument ? 1 : 0,
-      page.canGoBack ? 1 : 0,
+      (page.canGoBack ? "1" : "0") + light(page.currentURI),
       page.currentURI.spec.slice(0, 2000),
       page.contentTitle.slice(0, 200).replace(/\s+/g, " "),
       bad ? bad[1] + " " + bad[2] : "",
     ].join("\n");
   },
   go([url]) {
+    /* Going back skips pages nobody used, so that a site can't trap anyone.
+     * Whoever types an address did use the one they were on. */
+    const past = page.browsingContext.sessionHistory;
+    if (past?.count) past.getEntryAtIndex(past.index).hasUserInteraction = true;
     leaving = { id: here(), url, since: Date.now() };
     page.fixupAndLoadURIString(url, { triggeringPrincipal: Services.scriptSecurityManager.createNullPrincipal({}) });
   },
@@ -106,6 +132,15 @@ const commands = {
   zoom([z]) { page.fullZoom = z; },
   /* The settings that can change while it runs. Whether uBlock Origin is on. */
   prefs(list) { for (const [name, value] of list) (typeof value === "string" ? Services.prefs.setStringPref : Services.prefs.setBoolPref)(name, value); },
+  /* Scripts on or off for the site that is open. */
+  full([on]) {
+    const s = site(page.currentURI);
+    if (!s) return;
+    const others = fullSites().filter(x => x !== s);
+    Services.prefs.setStringPref(FULL, (on ? [...others, s] : others).slice(-300).join(" "));
+    Services.prefs.savePrefFile(null);
+    page.reload();
+  },
   ublock([on]) { return ublock(!!on); },
   /* A picture of the page from row y on, n rows, at zoom z. Rows are in the
    * page's pixels; 0 rows is what is on Firefox's own screen. */
@@ -193,6 +228,7 @@ window.addEventListener("load", () => {
     if (topic === "domwindowopened" && win !== window) win.addEventListener("load", () => win.close(), { once: true });
   });
   page.addProgressListener(progress, Ci.nsIWebProgress.NOTIFY_ALL);
+  Services.obs.addObserver(onRequest, "http-on-modify-request");
   page.focus();
   connect();
   /* Someone may have changed it while Firefox wasn't running. */
