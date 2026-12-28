@@ -1,0 +1,9 @@
+<?xml version="1.0"?>
+<!-- Nobody sees this window, so it shows a corner of the page and leaves the
+     rest undrawn. The page is still laid out for the whole of the window. -->
+<window id="main" xmlns="http://www.mozilla.org/keymaster/gatekeeper/there.is.only.xul" xmlns:html="http://www.w3.org/1999/xhtml" windowtype="navigator:browser" width="536" height="649" style="margin:0;padding:0">
+  <html:script src="chrome://inkwell/content/main.js"/>
+  <html:div style="position:absolute;top:0;left:0;width:8px;height:8px;overflow:hidden">
+    <browser id="page" type="content" primary="true" remote="true" maychangeremoteness="true" messagemanagergroup="browsers" src="about:blank" style="display:block;width:100vw;height:100vh"/>
+  </html:div>
+</window>
