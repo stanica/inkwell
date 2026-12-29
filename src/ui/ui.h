@@ -253,37 +253,17 @@ static int kb_forced;
 static int kb_visible(void) { return kb_forced || !keyboards(); }
 static int kb_line(void) { return kb_visible() ? KB_TOP : H; }
 
-/* A typed key as kb_tap gives them, or K_NONE for one that types nothing. */
-static int kb_typed(event e) {
-    if (e.y & (MOD_CTRL | MOD_ALT)) return K_NONE;
-    if (e.x == HK_ENTER) return K_ENTER;
-    if (e.x == HK_BACK) return K_BACK;
-    return e.x < 128 ? e.x : K_NONE;
-}
+#include "edit.h"
 
 /* ---- text entry screen ---------------------------------------------------- */
 
 #define FIELD_Y 360
 #define FIELD_H 120
 
-static void field_draw(const char *buf, int secret, int shown) {
-    char vis[256], fit[260];
-    int n = strlen(buf);
-    if (secret && !shown) {
-        int k = 0;
-        for (int i = 0; i < n && k < (int)sizeof vis - 4; i++) { memcpy(vis + k, "•", 3); k += 3; }
-        vis[k] = 0;
-    } else {
-        snprintf(vis, sizeof vis, "%s", buf);
-    }
-    /* Keep the end of long text visible, since that's where typing happens. */
-    const char *p = vis;
-    while (*p && text_width(&f_ui, 52, p) > W - 2 * MARGIN - 80) { p++; while ((*p & 0xC0) == 0x80) p++; }
-    snprintf(fit, sizeof fit, "%s", p);
+static void field_draw(editor *ed, int secret, int shown) {
     rrect_fill(MARGIN, FIELD_Y, W - 2 * MARGIN, FIELD_H, 24, 0xF0);
     rrect_line(MARGIN + 1.5f, FIELD_Y + 1.5f, W - 2 * MARGIN - 3, FIELD_H - 3, 23, 3, BLACK);
-    int end = text(&f_ui, 52, MARGIN + 30, FIELD_Y + 30, fit, BLACK);
-    fill(end + 4, FIELD_Y + 26, 4, 66, BLACK);
+    edit_draw_box(ed, secret && !shown, 52, MARGIN + 30, FIELD_Y + 30, 66, W - 2 * MARGIN - 80);
 }
 
 /* A full-screen prompt. Returns 1 when the user taps the enter key, 0 on
@@ -293,12 +273,15 @@ static void field_draw(const char *buf, int secret, int shown) {
 static int text_entry_run(const char *title, const char *prompt, char *buf, int n, int secret) {
     const rect show_btn = {W - MARGIN - 200, FIELD_Y + FIELD_H + 28, 200, 80};
     const rect field = {MARGIN, FIELD_Y, W - 2 * MARGIN, FIELD_H};
-    int shown = 0, dirty = 0;
+    editor ed;
+    int shown = 0, dirty = 0, stale = 0; /* stale: changed, and not drawn yet */
+    edit_begin(&ed, buf, n, 0);
     kb_shift = kb_sym = 0;
 page:
+    stale = 0;
     header(title);
     text(&f_ui, 38, MARGIN, 220, prompt, 0x40);
-    field_draw(buf, secret, shown);
+    field_draw(&ed, secret, shown);
     if (secret) pill(show_btn, shown ? "Hide" : "Show", 0);
     if (kb_visible()) kb_draw();
     /* The prompt replaces the whole page, and the keyboard leaves a strong
@@ -307,10 +290,18 @@ page:
     if (advanced_display()) flip_flash();
     else flip();
     for (;;) {
-        event e = input_wait(dirty ? type_pause_ms() : -1);
+        if (stale && !events_waiting()) { /* letters that came together are drawn together */
+            field_draw(&ed, secret, shown);
+            type_frame(MARGIN, FIELD_Y, W - 2 * MARGIN, FIELD_H);
+            stale = 0;
+        }
+        /* On the PW4 the sharper text comes with a flash, which holds up the
+         * next key. Under the on-screen keyboard it is left out. */
+        int sharper = dirty && !(advanced_display() && kb_visible());
+        event e = input_wait(sharper ? type_pause_ms() : -1);
         if (e.type == EV_NONE) {
-            if (dirty) {
-                field_draw(buf, secret, shown);
+            if (sharper) {
+                field_draw(&ed, secret, shown);
                 type_settle(MARGIN, FIELD_Y, W - 2 * MARGIN, FIELD_H);
                 dirty = 0;
             }
@@ -327,6 +318,7 @@ page:
         if (e.type == EV_KEYPRESS ? e.x == HK_ESC : hit(back_btn, e.x, e.y)) {
             press_forget();
             if (advanced_display()) screen_taken_back();
+            edit_end(&ed);
             return 0;
         }
         if (e.type == EV_TAP && keyboards() && hit(field, e.x, e.y)) { kb_forced = !kb_forced; dirty = 0; press_forget(); goto page; }
@@ -334,31 +326,27 @@ page:
             press_forget();
             shown = !shown;
             pill(show_btn, shown ? "Hide" : "Show", 0);
-            field_draw(buf, secret, shown);
+            field_draw(&ed, secret, shown);
             refresh(MARGIN, FIELD_Y, W - 2 * MARGIN, FIELD_H + 28 + 80, WF_GL16, 0, 0);
             continue;
         }
-        int c = e.type == EV_KEYPRESS ? kb_typed(e) : kb_visible() ? kb_tap(e.x, e.y) : K_NONE, len = strlen(buf);
+        int c = e.type == EV_KEYPRESS ? e.x : kb_visible() ? kb_tap(e.x, e.y) : K_NONE;
         if (c == K_NONE) continue;
-        if (c == K_ENTER) { if (advanced_display()) screen_taken_back(); return 1; }
-        if (c == K_BACK) {
-            while (len > 0 && (buf[len - 1] & 0xC0) == 0x80) len--;
-            if (len > 0) buf[len - 1] = 0;
-        } else if (c > 0 && len < n - 1) {
-            buf[len] = (char)c;
-            buf[len + 1] = 0;
+        if (c == K_ENTER || c == HK_ENTER) {
+            if (advanced_display()) screen_taken_back();
+            edit_end(&ed);
+            return 1;
         }
-        dirty = 1;
-        if (events_waiting()) continue; /* more letters already: draw them together */
-        field_draw(buf, secret, shown);
-        type_frame(MARGIN, FIELD_Y, W - 2 * MARGIN, FIELD_H);
+        if (edit_key(&ed, c == K_BACK ? HK_BACK : c, e.type == EV_KEYPRESS ? e.y : 0, secret)) dirty = stale = 1;
     }
 }
 static int text_entry(const char *title, const char *prompt, char *buf, int n, int secret) {
     int had = want_keys;
     want_keys = 1;
     kb_forced = 0;
+    typing(1);
     int r = text_entry_run(title, prompt, buf, n, secret);
+    typing(0);
     want_keys = had;
     return r;
 }

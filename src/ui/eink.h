@@ -17,6 +17,8 @@
 #include <sys/stat.h>
 #include <linux/fb.h>
 #include <linux/input.h>
+#include <sys/socket.h>
+#include <linux/netlink.h>
 
 #define STB_TRUETYPE_IMPLEMENTATION
 #define STBTT_STATIC
@@ -280,6 +282,40 @@ static int flash_every(void) {
     return every;
 }
 
+/* key = yes (or 1) in display.conf; dflt when the key or the file is missing */
+static int display_conf_yes(const char *key, int dflt) {
+    FILE *f = fopen(DISPLAY_CONF, "r");
+    char line[128], k[48], val[16];
+    int r = dflt;
+    while (f && fgets(line, sizeof line, f))
+        if (sscanf(line, " %47[a-z_] = %15s", k, val) == 2 && !strcmp(k, key)) r = !strcmp(val, "yes") || !strcmp(val, "1");
+    if (f) fclose(f);
+    return r;
+}
+
+/* refresh_log = yes in display.conf appends one line per screen update to
+ * /tmp/refresh.log, so a ghost can be matched to the update that left it:
+ * time in ms, app, why, region, waveform asked for -> sent, full or partial.
+ * It holds no text from the screen. Past 256 KB it moves to refresh.log.old
+ * and starts again, so the two files never pass 512 KB of RAM in /tmp. */
+#define REFRESH_LOG "/tmp/refresh.log"
+#define REFRESH_LOG_MAX (256 * 1024)
+static void refresh_log(const char *why, int x, int y, int w, int h, int wf, int full) {
+    static int on = -1;
+    if (on < 0) on = display_conf_yes("refresh_log", 0);
+    if (!on) return;
+    FILE *f = fopen(REFRESH_LOG, "a");
+    if (f && fseek(f, 0, SEEK_END) == 0 && ftell(f) >= REFRESH_LOG_MAX) {
+        fclose(f);
+        rename(REFRESH_LOG, REFRESH_LOG ".old");
+        f = fopen(REFRESH_LOG, "a");
+    }
+    if (!f) return;
+    fprintf(f, "%ld %s %s %dx%d+%d+%d wf %d->%u %s\n", mono_ms(), app_name(), why, w, h, x, y, wf,
+            wf_board(wf, full), full ? "full" : "partial");
+    fclose(f);
+}
+
 /* full=1 flashes the panel and clears ghosting, full=0 changes only what
  * changed. Drawing can carry on straight away, and wait is almost never
  * needed (but see wait_last_update).
@@ -312,10 +348,14 @@ static void refresh(int x, int y, int w, int h, int wf, int full, int wait) {
     }
     int big = w * h >= W * H / 2, first = first_page_pending && big;
     if (first) first_page_pending = 0;
+    const char *why = full ? "full" : "partial"; /* for refresh_log */
     if (advanced_display()) {
         if (!full && !first) pages_since_flash += (float)w * h / (W * H);
         if (full || first || (big && (wf == WF_GC16 || wf == WF_GL16) && pages_since_flash >= flash_every())) {
-            if (!full) { x = y = 0; w = panel_w(); h = panel_h(); wf = WF_GC16; full = 1; }
+            if (!full) {
+                why = first ? "first-page" : "periodic";
+                x = y = 0; w = panel_w(); h = panel_h(); wf = WF_GC16; full = 1;
+            }
             pages_since_flash = 0;
         }
     }
@@ -327,6 +367,7 @@ static void refresh(int x, int y, int w, int h, int wf, int full, int wait) {
      * so the two can't collide; 1 s covers the slowest waveform */
     if (big && board_pw4() && last_mk && mono_ms() - last_mk_ms < 1000) wait_last_update();
     if (screen_turned) canvas_copy(x, y, w, h); /* after the wait, for the same reason */
+    refresh_log(why, x, y, w, h, wf, full);
     unsigned mk = send_update(x, y, w, h, wf, full);
     if (mk) { last_mk = mk; last_mk_ms = mono_ms(); }
     if (!mk) {
@@ -598,9 +639,47 @@ static void touch_load(void) {
 }
 
 
+/* On PW3 the Hall driver sends debounced kobject events, not input events.
+ * Listen only while the app is running. An absent sensor or unavailable
+ * socket leaves the normal power button and idle timer alone. */
+static int coverfd = -1;
+enum { COVER_NONE, COVER_CLOSED, COVER_OPENED };
+
+static void cover_listen(void) {
+    if (coverfd >= 0 || board_pw4() || access("/dev/hall", F_OK)) return;
+    int fd = socket(AF_NETLINK, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, NETLINK_KOBJECT_UEVENT);
+    if (fd < 0) return;
+    struct sockaddr_nl addr = {.nl_family = AF_NETLINK, .nl_groups = 1};
+    if (bind(fd, (struct sockaddr *)&addr, sizeof addr) < 0) close(fd);
+    else coverfd = fd;
+}
+
+/* The first field is NUL-terminated. Keep only the last transition, so a
+ * close and reopen queued while a child app ran won't put us back to sleep. */
+static int cover_event(void) {
+    static const char shut[] = "online@/devices/virtual/misc/hall";
+    static const char open[] = "offline@/devices/virtual/misc/hall";
+    int last = COVER_NONE;
+    while (coverfd >= 0) {
+        struct sockaddr_nl from;
+        socklen_t len = sizeof from;
+        char msg[64];
+        ssize_t n = recvfrom(coverfd, msg, sizeof msg, 0, (struct sockaddr *)&from, &len);
+        if (n < 0) {
+            if (errno == EINTR || errno == ENOBUFS) continue;
+            if (errno != EAGAIN) { close(coverfd); coverfd = -1; }
+            break;
+        }
+        if (len != sizeof from || from.nl_family != AF_NETLINK || from.nl_pid != 0) continue;
+        if (n >= (ssize_t)sizeof shut && !memcmp(msg, shut, sizeof shut)) last = COVER_CLOSED;
+        if (n >= (ssize_t)sizeof open && !memcmp(msg, open, sizeof open)) last = COVER_OPENED;
+    }
+    return last;
+}
 #include "keyboard.h"
 
 static void input_open(void) {
+    cover_listen();
     for (int n = 0; n < 8; n++) {
         char path[32], name[64] = "";
         snprintf(path, sizeof path, "/dev/input/event%d", n);
@@ -674,7 +753,26 @@ static void evq_push(event e) {
     evq_add(e);
 }
 
+/* Fast typing rolls from one finger to the next: the second lands before the
+ * first lifts. While typing is on, that ends the first one's tap and starts
+ * the second's, where otherwise only the first counts. The kernel keeps each
+ * finger's position in a slot of its own, and sends only what changed. */
+#define SLOTS 16
+static int rolling, t_slot, t_active, slot_x[SLOTS], slot_y[SLOTS];
+static int touch_x(int v) { return (v - tx0) * (panel_w() - 1) / (tx1 - tx0 ? tx1 - tx0 : 1); }
+static int touch_y(int v) { return (v - ty0) * (panel_h() - 1) / (ty1 - ty0 ? ty1 - ty0 : 1); }
 static void input_events(int quiet);
+static void typing(int on) {
+    if (on && !rolling) {
+        input_events(0);
+        struct { __u32 code; __s32 v[SLOTS]; } x = {ABS_MT_POSITION_X, {0}}, y = {ABS_MT_POSITION_Y, {0}};
+        struct input_absinfo slot;
+        t_active = t_slot = ioctl(touchfd, EVIOCGABS(ABS_MT_SLOT), &slot) == 0 && slot.value >= 0 && slot.value < SLOTS ? slot.value : 0;
+        if (ioctl(touchfd, EVIOCGMTSLOTS(sizeof x), &x) >= 0 && ioctl(touchfd, EVIOCGMTSLOTS(sizeof y), &y) >= 0)
+            for (int i = 0; i < SLOTS; i++) { slot_x[i] = touch_x(x.v[i]); slot_y[i] = touch_y(y.v[i]); }
+    }
+    rolling = on;
+}
 
 /* Drops waiting taps (after a child app, or when the page changes under
  * the finger), but still follows the finger so the position stays right. */
@@ -684,7 +782,16 @@ static void input_drain(void) {
     evq_head = evq_tail = 0;
 }
 
-static void input_read(void) { input_events(0); }
+static void input_read(void) {
+    if (cover_event() == COVER_CLOSED) {
+        /* Power exits some apps. Sleep in place instead. The lock
+         * screen and Dashboard handle sleep themselves. */
+        if (idle_hook) { idle_hook(); idle_touch(); }
+        else evq_push((event){EV_POWER, 0, 0, 0, 0});
+        return;
+    }
+    input_events(0);
+}
 
 /* 1 when either power key device reports a press. If both report the same
  * press, the second within half a second is dropped. */
@@ -715,14 +822,22 @@ static void input_events(int quiet) {
         for (int i = 0; i < n / (long)sizeof *ev; i++) {
             struct input_event *e = &ev[i];
             if (e->type == EV_ABS) {
-                if (e->code == ABS_MT_POSITION_X) t_x = (e->value - tx0) * (panel_w() - 1) / (tx1 - tx0 ? tx1 - tx0 : 1), t_moved = 1;
-                else if (e->code == ABS_MT_POSITION_Y) t_y = (e->value - ty0) * (panel_h() - 1) / (ty1 - ty0 ? ty1 - ty0 : 1), t_moved = 1;
+                int mine = !rolling || t_slot == t_active;
+                if (e->code == ABS_MT_SLOT) { if (e->value >= 0 && e->value < SLOTS) t_slot = e->value; }
+                else if (e->code == ABS_MT_POSITION_X) { slot_x[t_slot] = touch_x(e->value); if (mine) t_x = slot_x[t_slot], t_moved = 1; }
+                else if (e->code == ABS_MT_POSITION_Y) { slot_y[t_slot] = touch_y(e->value); if (mine) t_y = slot_y[t_slot], t_moved = 1; }
                 else if (e->code == ABS_MT_TRACKING_ID) {
                     /* The kernel drops coordinates that didn't change, so a finger
                      * landing where the last one lifted sends none. Count the
                      * landing itself as movement. */
-                    if (e->value >= 0 && !t_down) { t_down = 1; t_sx = -1; t_moved = 1; }
-                    else if (e->value < 0 && t_down) {
+                    if (e->value >= 0 && t_down && !mine) {
+                        if (!quiet) evq_push((event){EV_TAP, t_sx >= 0 ? t_sx : t_x, t_sx >= 0 ? t_sy : t_y, t_x, t_y});
+                        t_down = 0;
+                    }
+                    if (e->value >= 0 && !t_down) {
+                        t_down = 1; t_sx = -1; t_moved = 1;
+                        if (rolling) { t_active = t_slot; t_x = slot_x[t_slot]; t_y = slot_y[t_slot]; }
+                    } else if (e->value < 0 && t_down && mine) {
                         t_down = 0;
                         touch_save();
                         if (!quiet) evq_push((event){EV_TAP, t_sx >= 0 ? t_sx : t_x, t_sx >= 0 ? t_sy : t_y, t_x, t_y});
@@ -737,10 +852,10 @@ static void input_events(int quiet) {
 }
 
 /* What to poll for input: the touch panel, the power keys and any keyboard. */
-#define INPUT_FDS (4 + MAX_KEYBOARDS)
+#define INPUT_FDS (5 + MAX_KEYBOARDS)
 static int input_fds(struct pollfd *p) {
-    int fds[4] = {touchfd, keyfd, keyfd2, hw_watch}, n = 0;
-    for (int i = 0; i < 4; i++) p[n++] = (struct pollfd){fds[i], POLLIN, 0};
+    int fds[5] = {touchfd, keyfd, keyfd2, hw_watch, coverfd}, n = 0;
+    for (int i = 0; i < 5; i++) p[n++] = (struct pollfd){fds[i], POLLIN, 0};
     for (int i = 0; i < MAX_KEYBOARDS; i++) p[n++] = (struct pollfd){hw_kb[i].fd, POLLIN, 0};
     return n;
 }

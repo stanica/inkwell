@@ -30,7 +30,7 @@ static int cx, cy, wrap_pending, attr;
 static int top_m, bot_m; /* scroll region, inclusive */
 static int save_cx, save_cy, save_attr;
 static int alt_on, alt_cx, alt_cy;
-static int cursor_on = 1, app_cursor;
+static int cursor_on = 1, app_cursor, paste_marks;
 static unsigned char dirty_row[MAXR];
 static int show_kb = 1;
 
@@ -90,7 +90,7 @@ static void put_char(int c) {
 }
 
 static void reset_term(void) {
-    attr = 0; top_m = 0; bot_m = rows - 1; cursor_on = 1; app_cursor = 0;
+    attr = 0; top_m = 0; bot_m = rows - 1; cursor_on = 1; app_cursor = paste_marks = 0;
     clear_rows(0, MAXR);
     move_to(0, 0);
 }
@@ -110,6 +110,7 @@ static void set_mode(int on) {
         int m = i < nparam ? param[i] : 0;
         if (!priv) continue;
         if (m == 1) app_cursor = on;
+        else if (m == 2004) paste_marks = on;
         else if (m == 25) { cursor_on = on; dirty_row[cy] = 1; }
         else if (m == 47 || m == 1047 || m == 1049) {
             if (on == alt_on) continue;
@@ -400,6 +401,26 @@ static void start_shell(void) {
 
 static void say(const char *s) { while (*s) feed((unsigned char)*s++); }
 
+/* Types the clipboard. A program that asks for it is told where pasted text
+ * begins and ends, so that it doesn't take it for commands. */
+static void send_all(const char *s, int n) {
+    while (n > 0) {
+        ssize_t k = write(master, s, n > 512 ? 512 : n);
+        if (k > 0) { s += k; n -= k; continue; }
+        struct pollfd p = {master, POLLOUT, 0};
+        if (errno != EINTR && (errno != EAGAIN || poll(&p, 1, 300) <= 0)) return; /* it isn't reading */
+    }
+}
+static void paste(void) {
+    static char clip[EDIT_CLIP];
+    int n = clip_get(clip, sizeof clip, 1);
+    if (exited || !n) return;
+    for (int i = 0; i < n; i++) if (clip[i] == '\n') clip[i] = '\r';
+    if (paste_marks) send_all("\033[200~", 6);
+    send_all(clip, n);
+    if (paste_marks) send_all("\033[201~", 6);
+}
+
 static void send_key(int c) {
     if (exited) {
         typed_mods = 0;
@@ -521,6 +542,9 @@ int main(void) {
             continue;
         }
         if (e.type == EV_KEYPRESS) {
+            /* Ctrl with these is the shell's, so the clipboard needs shift too. */
+            if (e.y == (MOD_CTRL | MOD_SHIFT) && (e.x == 'V' || e.x == 'C')) { if (e.x == 'V') paste(); continue; }
+            if (e.y == MOD_SHIFT && e.x == HK_INSERT) { paste(); continue; }
             static const short to[] = {K_ENTER, K_BACK, X_ESC, X_TAB, X_UP, X_DOWN, X_LEFT, X_RIGHT};
             typed_mods = e.y;
             send_key(e.x >= HK_ENTER && e.x <= HK_RIGHT ? to[e.x - HK_ENTER] : e.x);

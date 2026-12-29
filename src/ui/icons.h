@@ -138,6 +138,12 @@ static void icon_gear(float cx, float cy, float s) {
     }
 }
 
+static void icon_search(float cx, float cy, float s) {
+    float t = s * 0.06f, r = s * 0.2f, c = s * 0.06f;
+    ring(cx - c, cy - c, r, t * 1.6f, BLACK);
+    line(cx - c + r * 0.8f, cy - c + r * 0.8f, cx + s * 0.28f, cy + s * 0.28f, t * 2.6f, BLACK);
+}
+
 static void icon_drop(float cx, float cy, float s) {
     float r = s * 0.24f;
     float tipy = cy - s * 0.4f;
