@@ -1,12 +1,14 @@
 /* btchip: starts the Paperwhite 4's Bluetooth chip, hands it to the kernel as
  * hci0 and holds it until it is told to stop (SIGTERM), then turns it off.
  * Usage: btchip FIRMWARE READY_FILE
+ *        btchip check      0 if this is the Kindle and firmware it is for
  *
  * The order matters. Amazon's kernel ignores the interrupt of the chip's
  * serial port, without clearing it, until 1 is written to uart_clk. Opening
  * the port before that locks up the only processor core, and the Kindle has
  * to be restarted by hand. The port is then bound again so that it learns
- * its new clock, as Amazon's own btd does. */
+ * its new clock, as Amazon's own btd does. Another firmware may want another
+ * order, so on any but the one this was tested with it touches nothing. */
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -27,6 +29,7 @@
 #define DRIVER ROOT "/sys/bus/platform/drivers/imx-uart/"
 #define PORT "2034000.serial\n"
 #define N_HCI_LINE 15
+#define TESTED "_rex-360278" /* the board and build of Kindle firmware 5.12.4 */
 #define HCIUARTSETPROTO _IOW('U', 200, int)
 
 static volatile sig_atomic_t stop;
@@ -168,7 +171,19 @@ static int start(const char *fw) {
     return reset() && full_speed() && address() && reset();
 }
 
+/* The first line of the firmware's version ends in its board and build. */
+static int tested(void) {
+    char l[200] = "";
+    FILE *f = fopen(ROOT "/proc/1/root/etc/version.txt", "r");
+    if (f) { if (!fgets(l, sizeof l, f)) l[0] = 0; fclose(f); }
+    l[strcspn(l, "\r\n")] = 0;
+    size_t n = strlen(l), k = strlen(TESTED);
+    return n > k && !strcmp(l + n - k, TESTED);
+}
+
 int main(int argc, char **argv) {
+    if (!tested()) return say("only for Kindle firmware 5.12.4 on a Paperwhite 4") + 3;
+    if (argc == 2 && !strcmp(argv[1], "check")) return 0;
     struct sigaction sa = {.sa_handler = on_stop};
     sigset_t term, before;
     sigaction(SIGTERM, &sa, 0);

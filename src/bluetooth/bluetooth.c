@@ -8,12 +8,15 @@
 #ifndef BT
 #define BT "/usr/local/apps/bluetooth/bt"
 #endif
+#ifndef BLUEZ
+#define BLUEZ "/usr/local/apps/bluetooth/root"
+#endif
 #define MAXKB 8
 
 typedef struct { char mac[18], name[80]; int connected; } device;
 static device paired[MAXKB], nearby[MAXKB];
 static int npaired, nnearby, searched;
-static enum { MISSING, OFF, STARTING, ON } state;
+static enum { UNSUPPORTED, MISSING, OFF, STARTING, ON } state;
 static const rect none;
 static rect main_btn, pair_btn, remove_btn, forget_btn[MAXKB], near_btn[MAXKB];
 
@@ -43,7 +46,7 @@ static int run(const char *cmd, const char *arg, void (*line)(char *)) {
 }
 
 static void on_status(char *l) {
-    state = !strcmp(l, "on") ? ON : !strcmp(l, "starting") ? STARTING : !strcmp(l, "off") ? OFF : MISSING;
+    state = !strcmp(l, "on") ? ON : !strcmp(l, "starting") ? STARTING : !strcmp(l, "off") ? OFF : !strcmp(l, "unsupported") ? UNSUPPORTED : MISSING;
 }
 static int split(char *l, device *d) {
     if (strlen(l) < 18 || l[17] != ' ') return 0;
@@ -86,6 +89,14 @@ static void draw(void) {
     for (int i = 0; i < MAXKB; i++) forget_btn[i] = near_btn[i] = none;
     header("Bluetooth");
     int y = 210;
+    if (state == UNSUPPORTED) {
+        text(&f_ui, 36, MARGIN, y, "This only works with Kindle firmware 5.12.4.", 0x30);
+        text(&f_ui, 32, MARGIN, y + 70, "On another one, turning on the Bluetooth chip could", 0x50);
+        text(&f_ui, 32, MARGIN, y + 116, "freeze the Kindle, so nothing was started.", 0x50);
+        if (access(BLUEZ, F_OK) == 0) pill(remove_btn = (rect){W / 2 - 230, H - 130, 460, 90}, "Remove download", 0);
+        flip();
+        return;
+    }
     if (state == MISSING) {
         text(&f_ui, 36, MARGIN, y, "Use a Bluetooth keyboard with Inkwell.", 0x30);
         text(&f_ui, 32, MARGIN, y + 70, "It needs BlueZ, Linux's Bluetooth software, which is", 0x50);

@@ -5,11 +5,13 @@
 # Usage: bt install | remove     BlueZ, and every pairing
 #        bt on | off             and it stays that way, also after a restart
 #        bt sleep | wake         around the Kindle's sleep: off, then as it was
-#        bt status               off, starting, on or missing
+#        bt status               off, starting, on, missing or unsupported
 #        bt list                 paired keyboards: ADDRESS yes|no NAME
 #        bt scan SECONDS         keyboards nearby: ADDRESS NAME
 #        bt pair ADDRESS         CODE 123456 to type on it, then OK or FAIL
 #        bt forget ADDRESS
+# On any firmware but the one it was tested with, it starts, loads and
+# downloads nothing.
 D=/usr/local/apps/bluetooth
 B=/usr/local/apps/bluetooth/root # BlueZ
 R=/run/bluetooth-app             # its processes, and B with its mounts at R/root
@@ -18,6 +20,8 @@ FW=$KINDLE/opt/brcm_4343w/bluetooth/firmware
 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
 fail() { echo "FAIL $*"; exit 1; }
+supported() { "$D/btchip" check 2>/dev/null; }
+need_supported() { supported || fail "Only for Kindle firmware 5.12.4"; }
 pid() { cat "/run/bluetooth-app/$1.pid" 2>/dev/null; } # empty once stopped
 alive() { p=$(pid "$1"); [ -n "$p" ] && kill -0 "$p" 2>/dev/null; }
 up() { alive chip && alive bluetoothd && [ -e $R/ready ]; }
@@ -35,6 +39,9 @@ wait_for() { # TENTHS COMMAND...
     t=$1; shift
     while ! "$@"; do t=$((t - 1)); [ $t -gt 0 ] || return 1; sleep 0.1; done
 }
+# The same while starting, but over at once when the Kindle is to sleep.
+await() { t=$1; shift; wait_for "$t" asleep_or "$@" && [ ! -e $R/asleep ]; }
+asleep_or() { [ -e $R/asleep ] || "$@"; }
 gone() { ! alive "$1"; }
 halt() { # NAME TENTHS
     if alive "$1"; then
@@ -45,21 +52,25 @@ halt() { # NAME TENTHS
 }
 
 start() {
+    supported || return 1
+    [ ! -e $R/asleep ] || return 1
     up && return 0
     [ -x $B/usr/lib/bluetooth/bluetoothd ] || return 1
     stop
     : > $R/log
     fw=$FW/BCM4343A1_001.002.009.0096.0416.hcd # the one Amazon's btd loads
     [ -f $fw ] || { echo "no firmware" >> $R/log; return 1; }
-    # The driver that low-energy keyboards need is made for one exact kernel,
-    # which refuses any other. Without it, older-style keyboards use the
-    # kernel's own.
-    build=$(sed -n '1s/.*-\([0-9]*\)$/\1/p' $KINDLE/etc/version.txt)
-    [ -e /dev/uhid ] || [ ! -f "$D/uhid-$build.ko" ] || insmod "$D/uhid-$build.ko" >> $R/log 2>&1
+    # The driver that low-energy keyboards need. Without it, older-style
+    # keyboards use the kernel's own.
+    [ -e /dev/uhid ] || insmod $D/uhid-360278.ko >> $R/log 2>&1
     wait_for 10 test -e /dev/uhid && user=true || user=false
     spawn chip $D/btchip $fw $R/ready
-    wait_for 120 chip_settled; [ -e $R/ready ] || return 1
-    mkdir -p $R/root
+    await 120 chip_settled && [ -e $R/ready ] || return 1
+    # Inkwell's app updates remove empty folders, and stop at ones in use, so
+    # these two that get something mounted on them are never empty.
+    mkdir -p $R/root $B/dev $B/run
+    for d in dev run; do [ -e $B/$d/.keep ] || : > $B/$d/.keep; done
+    [ -d $B/var/lib/bluetooth ] || mkdir -p -m 700 $B/var/lib/bluetooth
     mount --bind $B $R/root && mount -t tmpfs -o nosuid,noexec,size=64k,mode=755 none $R/root/dev &&
         mount -t tmpfs -o nosuid,nodev,noexec,size=1m,mode=755 none $R/root/run || return 1
     mknod -m 666 $R/root/dev/null c 1 3; mknod -m 666 $R/root/dev/urandom c 1 9
@@ -70,9 +81,9 @@ start() {
     printf '[General]\nName=Kindle\n[Policy]\nAutoEnable=true\n' > $R/root/etc/bluetooth/main.conf
     [ -s $R/root/etc/machine-id ] || chroot $R/root dbus-uuidgen > $R/root/etc/machine-id
     spawn dbus chroot $R/root dbus-daemon --system --nofork --nopidfile
-    wait_for 50 test -S $R/root/run/dbus/system_bus_socket || return 1
+    await 50 test -S $R/root/run/dbus/system_bus_socket || return 1
     spawn bluetoothd chroot $R/root /usr/lib/bluetooth/bluetoothd -n
-    wait_for 50 powered
+    await 50 powered
 }
 # Every keyboard BlueZ knows of, in one question, as each takes a moment:
 # BONDED CONNECTED ADDRESS NAME. Not all say what they are, so whatever has
@@ -105,13 +116,14 @@ stop() {
     halt dbus 5
     halt chip 20
     # Whatever happened to btchip, the chip doesn't stay on.
-    [ "$(dd if=/proc/bluetooth/btenable bs=1 count=1 2>/dev/null)" != 1 ] || echo 0 > /proc/bluetooth/btenable
+    ! supported || [ "$(dd if=/proc/bluetooth/btenable bs=1 count=1 2>/dev/null)" != 1 ] || echo 0 > /proc/bluetooth/btenable
     for m in $R/root/run $R/root/dev $R/root; do ! grep -q " $m " /proc/mounts || umount $m || umount -l $m; done
     rm -f /run/bluetooth-app/ready
 }
 
 case "$1" in
 install)
+    need_supported
     lock
     stop
     mkdir -p $B/etc/apk
@@ -137,31 +149,43 @@ remove)
     echo OK
     ;;
 on)
+    need_supported
+    rm -f /run/bluetooth-app/asleep
     lock
     start || { stop; fail "Bluetooth didn't start"; }
     : > $D/on
     echo OK
     ;;
 off) lock; rm -f /usr/local/apps/bluetooth/on; stop; echo OK ;;
-sleep) lock; stop ;;
+sleep)
+    # Inkwell waits only so long for this, so a start still going gives up.
+    mkdir -p $R
+    : > $R/asleep
+    lock
+    stop
+    ;;
 wake)
-    [ -f $D/on ] || exit 0
+    [ -f $D/on ] && supported || exit 0
+    [ -n "$BT_BACKGROUND" ] || rm -f /run/bluetooth-app/asleep
     [ -n "$BT_BACKGROUND" ] || { BT_BACKGROUND=1 setsid "$0" wake < /dev/null > /dev/null 2>&1 & exit 0; }
     lock
     start || stop
     ;;
 status)
-    if [ ! -x $B/usr/lib/bluetooth/bluetoothd ]; then echo missing
+    if ! supported; then echo unsupported
+    elif [ ! -x $B/usr/lib/bluetooth/bluetoothd ]; then echo missing
     elif up; then echo on
     elif [ -f $D/on ]; then echo starting
     else echo off; fi
     ;;
 list) devices | sed -n 's/^yes \([a-z]*\) \([^ ]*\)/\2 \1/p' ;;
 scan)
+    need_supported
     ctl --timeout "$(($2))" scan on > /dev/null
     devices | sed -n 's/^no [a-z]* //p'
     ;;
 pair)
+    need_supported
     address "$2" || fail "Not an address"
     out=/run/bluetooth-app/pair
     pairable true

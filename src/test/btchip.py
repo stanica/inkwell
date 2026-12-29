@@ -1,6 +1,6 @@
 """Runs btchip (built with ROOT="root" and NO_KERNEL) against a pretend chip on
-a pseudo-terminal: the order it starts in, every part of the firmware, chips
-that don't answer or refuse, and being told to stop at any moment.
+a pseudo-terminal: the order it starts in, every part of the firmware, other
+Kindle firmware, where it must touch nothing, chips that don't answer or refuse, and being told to stop at any moment.
 Usage: btchip.py BTCHIP SCRATCH_DIR"""
 import multiprocessing, os, pty, signal, struct, subprocess, sys, threading, time
 
@@ -8,10 +8,25 @@ exe, work = os.path.abspath(sys.argv[1]), sys.argv[2]
 P = "root/proc/bluetooth/"; DRV = "root/sys/bus/platform/drivers/imx-uart/"
 CONTROLS = [P + "btenable", P + "sleep/uart_clk", P + "sleep/btwake", DRV + "bind", DRV + "unbind"]
 
+VERSION = "System Software Version: 042-juno_1204_moonshine_rex-360278\nTue Feb  4 10:36:09 UTC 2020\n"
+
+def refused(name, version):
+    os.makedirs(f"{work}/{name}"); os.chdir(f"{work}/{name}")
+    for d in (P + "sleep", DRV, "root/dev", "root/proc/1/root/etc"): os.makedirs(d)
+    for f in CONTROLS: open(f, "w").close()
+    for f in ("ttymxc0", "ttymxc2"): os.mkfifo("root/dev/" + f) # opening one would show, by blocking or in the listing
+    if version is not None: open("root/proc/1/root/etc/version.txt", "w").write(version)
+    for args in (["fw", "ready"], ["check"]):
+        p = subprocess.run([exe] + args, capture_output=True, text=True, timeout=2)
+        assert p.returncode == 3 and "only for" in p.stderr, (name, args, p)
+    assert not any(os.path.getsize(f) for f in CONTROLS) and not os.path.exists("ready"), (name, "touched the chip")
+
 def trial(name, mode="", stop_after=None):
     os.makedirs(f"{work}/{name}"); os.chdir(f"{work}/{name}")
     for d in (P + "sleep", DRV, "root/dev"): os.makedirs(d)
     for f in CONTROLS + ["root/dev/ttymxc0"]: open(f, "w").close()
+    os.makedirs("root/proc/1/root/etc"); open("root/proc/1/root/etc/version.txt", "w").write(VERSION)
+    assert subprocess.run([exe, "check"]).returncode == 0, "refuses the firmware it is for"
     open("root/proc/bt_mac_addr", "w").write("0A1B2C3D4E5F\n")
     fw = [(0xFC4C, bytes([i]) * (i % 200)) for i in range(60)] + [(0xFC4E, b"\xff" * 4)]
     open("fw", "wb").write(b"".join(struct.pack("<HB", o, len(d)) + d for o, d in fw))
@@ -52,7 +67,8 @@ def trial(name, mode="", stop_after=None):
 
 def run(case):
     mode, says, n = case
-    if n is not None:
+    if says == "firmware": refused(mode, n)
+    elif n is not None:
         ready, rc, *_ = trial(f"stop{n}", "", n)
         assert not ready and rc == 1, ("stopped early", n, rc)
     elif says:
@@ -72,5 +88,7 @@ if __name__ == "__main__":
     work = os.path.abspath(work)
     cases = [("", "", None), ("noise", "", None), ("silent", "doesn't answer", None), ("refuse", "refused", None),
              ("stall", "no answer", None)] + [("", "", n) for n in (0, 1, 10, 50)]
+    cases += [("newer", "firmware", VERSION.replace("360278", "3602780")), ("other", "firmware", VERSION.replace("1204", "1218").replace("360278", "397165")),
+              ("board", "firmware", VERSION.replace("_rex-", "_zelda-")), ("empty", "firmware", ""), ("none", "firmware", None)]
     with multiprocessing.get_context("fork").Pool(len(cases)) as pool:
         print("PASS btchip:", sum(pool.map(run, cases, 1)), "runs")
