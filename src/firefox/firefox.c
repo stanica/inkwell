@@ -8,6 +8,7 @@
  * web pages in is off. In its place all of Firefox runs as an ordinary user
  * with no way to gain rights, in a root with nothing but itself in it, five
  * harmless devices and the few parts of /proc it reads. */
+#define _GNU_SOURCE /* setresuid */
 #include "ui.h"
 #include <sys/mman.h>
 #include <grp.h>
@@ -36,6 +37,7 @@
 #define SHARED "/run/firefox-app" /* its /run */
 #define SOCKET SHARED "/inkwell.sock"
 #define FF_ID 1000
+#define ENDS_ID 64123 /* nobody's, for end_all() */
 #define TOP_H 150
 #define VIEW_H (H - TOP_H)
 #define STRIP_H (3 * VIEW_H) /* how much of the page is kept to scroll through */
@@ -149,6 +151,51 @@ static int restrict_proc(void) {
     return bad || mount(0, ROOT "/proc", 0, MS_REMOUNT | MS_BIND | MS_RDONLY | quiet, 0) ? -1 : 0;
 }
 
+/* How many processes of Firefox's user there are. */
+static int left_over(void) {
+    int n = 0;
+    DIR *d = opendir("/proc");
+    if (!d) return -1;
+    for (struct dirent *e; (e = readdir(d));) {
+        char path[300], l[200], st = 0;
+        int a, b, c, mine = 0;
+        if (e->d_name[0] < '0' || e->d_name[0] > '9') continue;
+        snprintf(path, sizeof path, "/proc/%s/status", e->d_name);
+        FILE *f = fopen(path, "r");
+        if (!f) continue;
+        while (fgets(l, sizeof l, f)) {
+            sscanf(l, "State: %c", &st);
+            if (sscanf(l, "Uid: %d %d %d", &a, &b, &c) == 3) mine = a == FF_ID || b == FF_ID || c == FF_ID;
+        }
+        fclose(f);
+        n += mine && st != 'Z';
+    }
+    closedir(d);
+    return n;
+}
+
+/* Ends whatever still runs as Firefox's user: a process can leave Firefox's
+ * group, so that isn't enough to go by. What ends them has that user's rights
+ * and no others, and is itself out of their reach. -1 if any are left. */
+static int end_all(void) {
+    for (int i = 0; i < 30; i++) {
+        int n = left_over();
+        if (n <= 0) return n;
+        pid_t pid = fork();
+        if (pid == 0) {
+            uid_t r = 0, e = 0, s = 0;
+            /* -1 is everyone it may signal: never as root */
+            if (setgroups(0, 0) || setresgid(FF_ID, FF_ID, FF_ID) || setresuid(ENDS_ID, FF_ID, ENDS_ID) ||
+                getresuid(&r, &e, &s) || r != ENDS_ID || e != FF_ID || s != ENDS_ID) _exit(1);
+            kill(-1, SIGKILL);
+            _exit(0);
+        }
+        if (pid > 0) waitpid(pid, 0, 0);
+        usleep(100000);
+    }
+    return left_over() ? -1 : 0;
+}
+
 static void firefox_exec(const char *prefs, int n) {
     setpgid(0, 0);
     int fd = open("/proc/self/oom_score_adj", O_WRONLY);
@@ -157,6 +204,8 @@ static void firefox_exec(const char *prefs, int n) {
     setrlimit(RLIMIT_CORE, &(struct rlimit){0, 0});
     if (chroot(ROOT) || chdir("/home/firefox") || setgroups(0, 0) || setgid(FF_ID) || setuid(FF_ID) ||
         prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)) _exit(126);
+    struct stat init;
+    if (!stat("/proc/1", &init)) _exit(126); /* it could see everyone's processes */
     prctl(PR_SET_PDEATHSIG, SIGKILL);
     /* Written from in here, as that user: whatever is in its folder can't
      * lead this anywhere else. */
@@ -192,6 +241,8 @@ static void supervise(int in) {
     n += snprintf(prefs + n, sizeof prefs - n, "\nuser_pref(\"" P_TABLE "\", \"%s\");\nuser_pref(\"" P_EXCEPT "\", %s);\n"
                   "user_pref(\"inkwell.ublock\", %s);\nuser_pref(\"inkwell.light\", %s);\n",
                   tracker_lists(), strict ? "false" : "true", ublock ? "true" : "false", light ? "true" : "false");
+    /* Only now may it be connected to: not by one that was left over. */
+    if (end_all() || chown(SOCKET, FF_ID, FF_ID)) _exit(1);
     if (run(ENGINE, "mount", 0) || restrict_proc()) { run(ENGINE, "umount", 0); _exit(1); }
     pid_t ff = fork();
     if (ff == 0) firefox_exec(prefs, n);
@@ -213,6 +264,7 @@ static void supervise(int in) {
         }
     }
     if (ff > 0) kill(-ff, SIGKILL); /* its content processes */
+    end_all();
     set_governor(usual); /* in case the app died in a hurry */
     usleep(300000);
     run(ENGINE, "umount", 0);
@@ -246,7 +298,7 @@ static void engine_start(void) {
     unlink(SOCKET);
     listener = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
     if (access(IMAGE, F_OK) || listener < 0 || bind(listener, (struct sockaddr *)&a, sizeof a) ||
-        chown(SOCKET, FF_ID, FF_ID) || chmod(SOCKET, 0600) || listen(listener, 1) || pipe(p)) { engine_dead(); return; }
+        chmod(SOCKET, 0600) || listen(listener, 1) || pipe(p)) { engine_dead(); return; }
     pid_t pid = fork();
     if (pid == 0) { close(p[1]); if (fork() == 0) supervise(p[0]); _exit(0); }
     close(p[0]);
@@ -448,6 +500,7 @@ static int have_page;
  * of the screen. */
 static unsigned char *grey, *bw;
 static int strip_y, strip_h, page_h, pos;
+static int fetching;    /* the page is still waiting for something from its site */
 static int box_scrolls; /* a box inside the page scrolls instead of the page */
 static int unsynced;    /* Firefox hasn't been told where pos is */
 static int marked, mark_x, mark_y; /* a tap's mark is on the page, and where */
@@ -455,12 +508,27 @@ static int marked, mark_x, mark_y; /* a tap's mark is on the page, and where */
 static rect addr_btn, light_btn, reload_btn, size_btn, enter_btn;
 static const rect none;
 
+/* The site an address is on. What comes before an @ is a name to log in with,
+ * which can be made to look like another site. */
 static void url_host(const char *url, char *out, int n) {
-    const char *p = strstr(url, "://");
-    p = p ? p + 3 : url;
-    if (!strncmp(p, "www.", 4)) p += 4;
-    int k = strcspn(p, "/?#");
+    const char *p = url + strspn(url, "abcdefghijklmnopqrstuvwxyz-:");
+    p = p > url && p[-1] == ':' && !strncmp(p, "//", 2) ? p + 2 : url;
+    int k = strcspn(p, "/\\?#");
+    for (int i = k - 1; i >= 0; i--) if (p[i] == '@') { p += i + 1; k -= i + 1; break; }
+    if (!strncmp(p, "www.", 4)) { p += 4; k -= 4; }
+    if (k >= n) { p += k - (n - 1); k = n - 1; }
     snprintf(out, n, "%.*s", k, p);
+}
+
+/* As text_fit, but keeps the end: that is the part of a site's name that says
+ * whose it is, and anyone can put what they like in front of it. */
+static void host_fit(font *f, int px, const char *host, int max_w, char *out, int n) {
+    snprintf(out, n, "%s", host);
+    while (*host && text_width(f, px, out) > max_w) {
+        host++;
+        while ((*host & 0xC0) == 0x80) host++;
+        snprintf(out, n, "...%s", host);
+    }
 }
 
 static void draw_top(void) {
@@ -506,11 +574,19 @@ static void draw_top(void) {
         rrect_fill(light_btn.x + 6, 52, 116, 56, 28, page_light == 1 ? BLACK : WHITE);
         text_center(&f_ui_bold, 30, light_btn.x + 64, 62, page_light == 1 ? "Light" : "Full", page_light == 1 ? WHITE : BLACK);
     }
-    char host[256], line_[300], fit[320];
-    url_host(cur_url, host, sizeof host);
-    snprintf(line_, sizeof line_, !cur_url[0] ? "Search or type an address" : state != E_READY ? "Starting Firefox..." : tap_waits ? "Working..." : loading ? "Loading %s" : "%s", host);
-    text_fit(&f_ui_bold, 34, line_, addr_btn.w - 60, fit, sizeof fit);
-    text(&f_ui_bold, 34, addr_btn.x + 34, addr_btn.y + 24, fit, cur_url[0] ? BLACK : 0x70);
+    const char *say = !cur_url[0] ? "Search or type an address" : state != E_READY ? "Starting Firefox..." : tap_waits ? "Working..." : 0;
+    char host[256], fit[320];
+    int tx = addr_btn.x + 34, ty = addr_btn.y + 24, room = addr_btn.w - 60;
+    if (say) {
+        text_fit(&f_ui_bold, 34, say, room, fit, sizeof fit);
+        text(&f_ui_bold, 34, tx, ty, fit, cur_url[0] ? BLACK : 0x70);
+    } else {
+        if (!strncmp(cur_url, "http://", 7)) { text(&f_ui, 24, tx, ty + 32, "Not secure", BLACK); ty -= 13; }
+        if (loading) { text(&f_ui_bold, 34, tx, ty, "Loading ", BLACK); int w = text_width(&f_ui_bold, 34, "Loading "); tx += w; room -= w; }
+        url_host(cur_url, host, sizeof host);
+        host_fit(&f_ui_bold, 34, host, room, fit, sizeof fit);
+        text(&f_ui_bold, 34, tx, ty, fit, BLACK);
+    }
     fill(MARGIN, TOP_H - 2, W - 2 * MARGIN, 2, BLACK);
 }
 
@@ -658,7 +734,7 @@ static void draw_problem(void) {
     fill(0, TOP_H, W, VIEW_H, WHITE);
     url_host(cur_url, host, sizeof host);
     text_center(&f_serif_bold, 64, W / 2, H / 2 - 160, "This page won't open", BLACK);
-    text_fit(&f_ui_bold, 36, host, W - 2 * MARGIN, fit, sizeof fit);
+    host_fit(&f_ui_bold, 36, host, W - 2 * MARGIN, fit, sizeof fit);
     text_center(&f_ui_bold, 36, W / 2, H / 2 - 60, fit, BLACK);
     text_center(&f_ui, 34, W / 2, H / 2, say, 0x40);
 }
@@ -704,20 +780,23 @@ static int place(int *w, int *h) {
     int asked = pos, by = box_scrolls && unsynced ? pos : 0;
     if (box_scrolls) asked = pos = 0;
     snprintf(arg, sizeof arg, "[%.2f,%.2f,%d]", unsynced && !box_scrolls ? pos / z : -1.0, by / z, loading);
-    int told = unsynced, box;
+    int told = unsynced, box, more;
     unsynced = 0;
     char *v = call(w ? "look" : "scroll", arg, 20000);
-    if (!v || sscanf(v, "%d %lf %lf %d %d", &box, &top, &height, w ? w : &told, h ? h : &told) != (w ? 5 : 3)) {
+    if (!v || sscanf(v, "%d %lf %lf %d %d %d", &box, &top, &height, &more, w ? w : &told, h ? h : &told) != (w ? 6 : 4)) {
         if (!box_scrolls) unsynced |= told;
         return v && w && !*v ? 1 : -1;
     }
     box_scrolls = box;
+    fetching = more;
     page_h = (int)(height * z + 0.5);
     if (page_h < VIEW_H) page_h = VIEW_H;
     /* Unless a finger moved it on meanwhile, the page is where Firefox says. */
     if (!finger && !unsynced && pos == asked) pos = box ? 0 : (int)(top * z + 0.5);
     return 0;
 }
+
+static int diff_a, diff_b; /* the rows of the view that take() found changed */
 
 /* Takes in the picture Firefox made, which starts at row y of the page. 1 if
  * the screen changed, -1 if it failed. */
@@ -750,11 +829,15 @@ static int take(int w, int h, int y) {
     fclose(f);
     unlink(FRAME); /* it takes up memory */
     if (!ok) return -1;
-    int changed = !have_page;
-    for (int j = 0; j < VIEW_H && !changed; j++) {
+    int changed = 0;
+    diff_a = VIEW_H;
+    diff_b = 0;
+    for (int j = 0; j < VIEW_H; j++) {
+        int d = !have_page;
         int a = pos - strip_y + j, b = pos - y + j;
-        if (a < 0 || a >= strip_h || b < 0 || b >= h) changed = (a < 0 || a >= strip_h) != (b < 0 || b >= h);
-        else changed = memcmp(grey + (long)a * W, grey2 + (long)b * W, W) != 0;
+        if (a < 0 || a >= strip_h || b < 0 || b >= h) d |= (a < 0 || a >= strip_h) != (b < 0 || b >= h);
+        else d |= memcmp(grey + (long)a * W, grey2 + (long)b * W, W) != 0;
+        if (d) { if (!changed) diff_a = j; diff_b = j + 1; changed = 1; }
     }
     unsigned char *t = grey; grey = grey2; grey2 = t;
     t = bw; bw = bw2; bw2 = t;
@@ -786,19 +869,39 @@ static long settle_ms, next_look;
 static int settle_at;
 static const int settle_after[] = {300, 1500, 4000, 8000};
 #define NSETTLE (int)(sizeof settle_after / sizeof *settle_after)
-static void settle(void) { settle_ms = mono_ms(); settle_at = 0; }
+/* A page can count as loaded with the best part still to come: a chat fetches
+ * what was said before only then, and can need more than a minute for it here,
+ * with long pauses between one request and the next. So a page runs on until it
+ * has asked for nothing for a while. */
+#define FETCH_MS 120000
+#define DRAW_MS 20000
+static long fetched_ms, next_fetch;
+static void settle(void) { settle_ms = fetched_ms = mono_ms(); settle_at = 0; }
+static int still_coming(long now) { return now - settle_ms < FETCH_MS && now - fetched_ms < DRAW_MS; }
+
+/* After something was typed and sent, an answer may come at any time: the page
+ * runs on for a while and is looked at again and again. */
+#define LIVE_MS 180000
+static long typed_ms, live_until, next_live, wifi_ms;
+static void sent(void) {
+    if (typed_ms && mono_ms() - typed_ms < 300000) { live_until = mono_ms() + LIVE_MS; next_live = wifi_ms = 0; }
+}
 
 static void look(int whole) {
-    int was = page_h;
+    int was = page_h, whole_view = marked || !have_page;
     if (problem[0]) {
         if (!have_page || marked) { have_page = 1; marked = strip_h = 0; page_h = VIEW_H; draw_all(); }
         return;
     }
     int w = 0, h = 0, r;
-    if (whole) { if (place(0, 0)) return; r = shot(); }
+    if (whole) { if (place(0, 0)) return; if (fetching) fetched_ms = mono_ms(); r = shot(); }
     else { if (place(&w, &h)) return; r = take(w, h, pos); }
     if (r < 0 || finger || rough || (marked && late.type == EV_TAP)) return; /* sharpen(), or the tap's own look, shows it */
-    if (r > 0 || marked || was != page_h) { marked = 0; paint(grey); refresh(0, TOP_H, W, VIEW_H, WF_GC16, 0, 0); }
+    if (r > 0 || marked || was != page_h) { marked = 0; paint(grey);
+        /* only what changed, so that a line of dots doesn't redraw it all */
+        if (whole_view || r <= 0 || was != page_h) refresh(0, TOP_H, W, VIEW_H, WF_GC16, 0, 0);
+        else refresh(0, TOP_H + diff_a, W, diff_b - diff_a, WF_GC16, 0, 0);
+    }
 }
 
 /* Wi-Fi may have gone off to save power while the page was being read. */
@@ -814,6 +917,7 @@ static void need_wifi(void) {
 
 static void navigate(const char *url) {
     char arg[4200];
+    typed_ms = live_until = 0;
     snprintf(pending, sizeof pending, "%s", url);
     snprintf(cur_url, sizeof cur_url, "%s", url);
     have_page = field_open = pos = unsynced = finger = rough = box_scrolls = strip_h = strip_y = 0;
@@ -905,7 +1009,7 @@ static void draw_start(void) {
         rect r = recent[i].r = (rect){MARGIN, 795 + i * 82, W - 2 * MARGIN, 82};
         char host[256], fit[300];
         url_host(recent[i].url, host, sizeof host);
-        text_fit(&f_ui, 26, host, 330, fit, sizeof fit);
+        host_fit(&f_ui, 26, host, 330, fit, sizeof fit);
         text_right(&f_ui, 26, W - MARGIN, r.y + 28, fit, 0x70);
         text_fit(&f_serif_bold, 42, recent[i].title, r.w - 360, fit, sizeof fit);
         text(&f_serif_bold, 42, MARGIN, r.y + 14, fit, BLACK);
@@ -1095,10 +1199,27 @@ static void url_encode(const char *in, char *out, int n) {
     out[k] = 0;
 }
 
+/* The keyboard's screen. Firefox pauses while keys come in: a busy page would
+ * take most of the processor, and every key would wait for it. It goes on in
+ * between, or a chat would lose its connection. */
+static void hold(int on) {
+    if (!on) thaw();
+    else if (state == E_READY && mono_ms() > keep_awake) freeze();
+}
+static int ask_text(const char *title, const char *prompt, char *buf, int n, int secret) {
+    int was = frozen;
+    typing_hook = hold;
+    hurry(1); /* until the main loop decides again */
+    int ok = text_entry(title, prompt, buf, n, secret);
+    typing_hook = 0;
+    if (!was) thaw();
+    return ok;
+}
+
 static void ask_address(int typed) { /* a key that was typed to get here, or 0 */
     char input[512] = {(char)typed}, url[2048], q[1600];
     kb_enter_label = "Go";
-    if (!text_entry("Go to", "Search, or type a web address", input, sizeof input, 0) || !input[0]) {
+    if (!ask_text("Go to", "Search, or type a web address", input, sizeof input, 0) || !input[0]) {
         if (cur_url[0]) draw_all(); else draw_start();
         return;
     }
@@ -1137,6 +1258,7 @@ static int choose(char *list) {
 
 static void press_enter(void) {
     call("enter", "[]", 20000);
+    sent();
     field_open = 0;
 }
 
@@ -1147,6 +1269,7 @@ static void tap_done(void) {
     tap_ms = tap_waits = 0;
     if (show) show_bar();
     settle();
+    sent();
 }
 static void tap_page(int px, int py) {
     char arg[64], js[1700];
@@ -1180,12 +1303,13 @@ static void tap_page(int px, int py) {
             snprintf(buf, sizeof buf, "%s", c + 1);
         }
         kb_enter_label = search ? "Search" : "Done";
-        int ok = text_entry("Type", label[0] ? label : "Text for this field", buf, sizeof buf, secret);
+        int ok = ask_text("Type", label[0] ? label : "Text for this field", buf, sizeof buf, secret);
         if (ok) {
             int k = json_str(js + 1, sizeof js - 3, buf);
             js[0] = '[';
             snprintf(js + 1 + k, 2, "]");
             call("type", js, 20000);
+            typed_ms = mono_ms();
             if (search) press_enter(); else field_open = 1;
         }
         memset(buf, 0, sizeof buf);
@@ -1283,7 +1407,7 @@ int main(void) {
     while (!want_exit) {
         int starting = state == E_CONNECT;
         int busy = starting || (cur_url[0] && state == E_READY && (loading || settle_at < NSETTLE));
-        hurry(starting || (state == E_READY && cur_url[0] && loading));
+        hurry(starting || (state == E_READY && cur_url[0] && (loading || (have_page && fetched_ms > settle_ms && still_coming(mono_ms())))));
         event e;
         want_moves = have_page && cur_url[0];
         if (late.type == EV_TAP) { e = late; late.type = EV_NONE; if (mono_ms() - late_ms > 8000) { settle(); continue; } }
@@ -1314,6 +1438,20 @@ int main(void) {
                     if (update_state()) show_bar();
                     look(1);
                     if (loading) next_look = mono_ms() + 3000;
+                    next_fetch = mono_ms() + 4000;
+                }
+            } else if (state == E_READY && cur_url[0] && have_page && now < live_until) {
+                if (now >= next_live) {
+                    if (now - wifi_ms > 60000) { need_wifi(); wifi_ms = now; }
+                    if (update_state()) show_bar();
+                    look(1);
+                    next_live = mono_ms() + 5000;
+                }
+            } else if (state == E_READY && cur_url[0] && have_page && still_coming(now)) {
+                if (now >= next_fetch) {
+                    if (update_state()) show_bar();
+                    look(1);
+                    next_fetch = mono_ms() + 5000;
                 }
             } else if (state == E_READY && now - touched > FREEZE_MS && now > keep_awake) freeze();
             if (state == E_DEAD && cur_url[0] && !field_open && (loading || busy)) {

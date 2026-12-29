@@ -15,44 +15,67 @@ D=/usr/local/apps/firefox
 HOME_DIR=/mnt/us/firefox
 IMG=$HOME_DIR/firefox.img
 R=/run/firefox         # where the file is opened
+N=/run/firefox-new     # and a new one, while Firefox is put in it
 SHARED=/run/firefox-app # the socket to the app, and nothing else
 OLD=$D/root            # version 1
 MB=800
+HAS=$HOME_DIR/packages  # what Firefox was made from
+PACKAGES="alpine-baselayout busybox ca-certificates font-dejavu font-liberation firefox-esr"
 
 fail() { echo "ERROR $*"; exit 1; }
 mounted() { grep -q " $1 " /proc/mounts; }
 # The Kindle's own mount opens the file, as inkwell-update does: that one
 # knows its loop devices. There this system is /mnt/own, the drive /mnt/base-us.
-open_file() { # file
-    mounted $R && return 0
-    mkdir -p $R
-    kindle mount -o loop,noatime,nosuid,nodev -t ext3 "/mnt/base-us${1#/mnt/us}" /mnt/own$R
+open_file() { # file, where
+    mounted $2 && return 0
+    mkdir -p $2
+    kindle mount -o loop,noatime,nosuid,nodev -t ext3 "/mnt/base-us${1#/mnt/us}" /mnt/own$2
 }
 # The drive can go to a computer over USB: never call it closed while it isn't.
-in_use() { mounted $R || grep -qs "firefox/firefox\.img" /sys/block/loop*/loop/backing_file; }
+in_use() { mounted $R || mounted $N || grep -qs "firefox/firefox\.img" /sys/block/loop*/loop/backing_file; }
 inner() { # what is mounted for Firefox inside its file
-    for m in $(awk -v r="$R/" 'index($2, r) == 1 { print $2 }' /proc/mounts | sort -r); do umount $m || umount -l $m; done
-    ! grep -q " $R/" /proc/mounts
+    for m in $(awk -v r="$R/" -v n="$N/" 'index($2, r) == 1 || index($2, n) == 1 { print $2 }' /proc/mounts | sort -r); do umount $m || umount -l $m; done
+    ! grep -q -e " $R/" -e " $N/" /proc/mounts
 }
 unmount() {
     inner
     for try in 1 2 3 4 5 6; do
         in_use || return 0
-        mounted $R && kindle umount -d /mnt/own$R
+        for d in $R $N; do ! mounted $d || kindle umount -d /mnt/own$d; done
         in_use || return 0
         sleep 0.5
     done
     return 1
 }
 # The only devices in there. The file itself is opened without any.
-devices() {
-    mount -t tmpfs -o nosuid,noexec,size=64k,mode=755 none $R/dev || return 1
+devices() { # where
+    d=$1
+    mount -t tmpfs -o nosuid,noexec,size=64k,mode=755 none $d/dev || return 1
     for n in "null 3" "zero 5" "full 7" "random 8" "urandom 9"; do
         set -- $n
-        mknod -m 666 $R/dev/$1 c 1 $2 || return 1
+        mknod -m 666 $d/dev/$1 c 1 $2 || return 1
     done
-    mkdir $R/dev/shm
+    mkdir $d/dev/shm
 }
+# Firefox has no business with the Kindle's own services, SSH among them, or
+# with the computer on its USB cable.
+guard() { # on or off
+    for i in lo usb0; do
+        rule="OUTPUT -o $i -m owner --uid-owner 1000 -j REJECT"
+        while kindle iptables -D $rule 2>/dev/null; do :; done
+        [ $1 = off ] || kindle iptables -I $rule || return 1
+    done
+}
+# What apk would put into an empty system today, a line for each package.
+latest() {
+    t=$(mktemp -d) || return 1
+    mkdir -p $t/etc/apk
+    cp -r /etc/apk/keys /etc/apk/repositories $t/etc/apk/
+    apk --root $t --initdb --no-cache add >/dev/null 2>&1
+    apk --root $t --no-cache --no-progress add --simulate $PACKAGES 2>/dev/null | made_from
+    rm -rf "${t:?}"
+}
+made_from() { sed -n 's/^([ 0-9]*\/[0-9]*) Installing //p' | sort; }
 # An empty system in a file, under another name until Firefox is in it.
 create() {
     mkdir -p $HOME_DIR
@@ -63,7 +86,7 @@ create() {
         dd if=/dev/zero bs=1M count=$((MB / 8)) 2>/dev/null >> $IMG.part || fail "The drive is full"
         echo "($i/$1)"
     done
-    kindle mke2fs -q -F -t ext3 -m 0 "/mnt/base-us${IMG#/mnt/us}.part" >/dev/null 2>&1 && open_file $IMG.part ||
+    kindle mke2fs -q -F -t ext3 -m 0 "/mnt/base-us${IMG#/mnt/us}.part" >/dev/null 2>&1 && open_file $IMG.part $N ||
         { rm -f $IMG.part; fail "Couldn't make room on the drive"; }
 }
 finish() { # closes a new file and gives it its name
@@ -140,27 +163,36 @@ END
 case "$1" in
 install)
     unmount || fail "Firefox is still running"
-    if [ -f $IMG ]; then open_file $IMG || fail "Couldn't open Firefox's file"; else create 8; fi
-    mkdir -p $R/etc/apk $R/dev $R/proc $R/run $R/home/firefox
-    cp -r /etc/apk/keys $R/etc/apk/
-    cp /etc/apk/repositories $R/etc/apk/
-    [ -d $R/lib/apk/db ] || init=--initdb
-    devices
+    if [ -f $IMG ] && [ -s $HAS ]; then
+        now=$(latest)
+        [ -n "$now" ] || fail "Alpine's list of packages didn't come"
+        [ "$now" != "$(cat $HAS)" ] || { echo DONE; exit 0; } # nothing newer
+    fi
+    # An update starts from nothing as well. Packages have scripts that run as
+    # root, and a page that broke into Firefox could have changed the programs
+    # in the old file that those would call.
+    create 8
+    mkdir -p $N/etc/apk $N/dev $N/proc $N/run $N/home/firefox
+    cp -r /etc/apk/keys /etc/apk/repositories $N/etc/apk/
+    devices $N
     log=$(mktemp)
-    # An upgrade too, so running it again brings security fixes.
-    { apk --root $R $init --no-cache --no-progress add -u alpine-baselayout busybox ca-certificates font-dejavu \
-        font-liberation firefox-esr 2>&1; echo "rc=$?"; } | tee $log
+    { apk --root $N --initdb --no-cache --no-progress add $PACKAGES 2>&1; echo "rc=$?"; } | tee $log
     grep -q '^rc=0$' $log; ok=$?
+    now=$(made_from < $log)
     rm -f $log
     [ $ok = 0 ] || { unmount; rm -f $IMG.part; fail "The download didn't finish"; }
-    grep -q '^firefox:' $R/etc/passwd || {
-        echo 'firefox:x:1000:1000::/home/firefox:/bin/false' >> $R/etc/passwd
-        echo 'firefox:x:1000:' >> $R/etc/group
-    }
+    echo 'firefox:x:1000:1000::/home/firefox:/bin/false' >> $N/etc/passwd
+    echo 'firefox:x:1000:' >> $N/etc/group
+    if [ -f $IMG ]; then # its settings, logins and history, which nothing here runs
+        open_file $IMG $R && [ -d $R/home/firefox ] && cp -a $R/home/firefox/. $N/home/firefox/ &&
+            [ "$(cd $R/home/firefox && find . | wc -l)" = "$(cd $N/home/firefox && find . | wc -l)" ] ||
+            { unmount; rm -f $IMG.part; fail "Couldn't copy your logins, so nothing was changed"; }
+    fi
     # Not -R: that would follow links Firefox's user left in there.
-    chown 1000:1000 $R/home/firefox
-    chmod 700 $R/home/firefox
+    chown 1000:1000 $N/home/firefox
+    chmod 700 $N/home/firefox
     finish
+    echo "$now" > $HAS
     echo DONE
     ;;
 move)
@@ -168,9 +200,9 @@ move)
     ! grep -q " $OLD/" /proc/mounts || fail "Firefox is still running"
     create 9
     # Its devices stay behind: it gets new ones each time it runs.
-    (cd $OLD && tar -cf - --exclude ./dev --exclude ./proc --exclude ./run .) | tar -xpf - -C $R &&
-        mkdir -p $R/dev $R/proc $R/run && [ -x $R/usr/bin/firefox-esr ] && [ -d $R/home/firefox ] &&
-        [ "$(find $OLD/usr $OLD/home | wc -l)" = "$(find $R/usr $R/home | wc -l)" ] ||
+    (cd $OLD && tar -cf - --exclude ./dev --exclude ./proc --exclude ./run .) | tar -xpf - -C $N &&
+        mkdir -p $N/dev $N/proc $N/run && [ -x $N/usr/bin/firefox-esr ] && [ -d $N/home/firefox ] &&
+        [ "$(find $OLD/usr $OLD/home | wc -l)" = "$(find $N/usr $N/home | wc -l)" ] ||
         { unmount; rm -f $IMG.part; fail "Couldn't move Firefox"; }
     finish
     for f in recent settings zoom; do [ ! -f $D/$f ] || mv $D/$f $HOME_DIR/$f; done
@@ -180,7 +212,9 @@ move)
     ;;
 mount)
     [ -f $IMG ] && [ -d $SHARED ] || exit 1
-    inner && open_file $IMG && [ -x $R/usr/bin/firefox-esr ] && window && devices || exit 1
+    # What an update left that was cut off, by an empty battery for one.
+    [ ! -f $IMG.part ] || { unmount && rm -f $IMG.part; }
+    inner && open_file $IMG $R && [ -x $R/usr/bin/firefox-esr ] && window && devices $R && guard on || exit 1
     squeeze 2>/dev/null
     cp /etc/resolv.conf $R/etc/resolv.conf
     [ -e /etc/localtime ] && cp -L /etc/localtime $R/etc/localtime
@@ -196,6 +230,7 @@ umount)
     # flash again, 14 seconds in place of 6. A restart closes it, as it does
     # Inkwell's own.
     unsqueeze 2>/dev/null
+    guard off
     inner && sync
     ;;
 close) unmount ;;

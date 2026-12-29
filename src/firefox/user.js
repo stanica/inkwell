@@ -1,7 +1,8 @@
 // Firefox's settings for the Kindle, copied into its profile at every start.
-// What isn't here is as Firefox ships it, its security above all.
+// What isn't here is as Firefox ships it.
 user_pref("toolkit.defaultChromeURI", "chrome://inkwell/content/main.xhtml");
-// One content process, no background services, nothing that moves.
+// One content process for all sites, for want of memory: Firefox usually keeps
+// each site in its own (Fission). No background services, nothing that moves.
 user_pref("dom.ipc.processCount", 1);
 user_pref("dom.ipc.processPrelaunch.enabled", false);
 user_pref("fission.autostart", false);
@@ -39,6 +40,21 @@ user_pref("network.http.keep-alive.timeout", 10);
 user_pref("network.manage-offline-status", false);
 user_pref("network.captive-portal-service.enabled", false);
 user_pref("network.connectivity-service.enabled", false);
+// What this screen and a Kindle without sound have no use for. Each is code
+// that a hostile page could otherwise look for holes in. Video stays.
+user_pref("webgl.disabled", true);
+user_pref("dom.webgpu.enabled", false);
+user_pref("dom.vr.enabled", false);
+user_pref("media.peerconnection.enabled", false);
+user_pref("media.navigator.enabled", false);
+user_pref("dom.webaudio.enabled", false);
+user_pref("media.webspeech.synth.enabled", false);
+user_pref("media.webspeech.recognition.enable", false);
+user_pref("dom.media.webcodecs.enabled", false);
+user_pref("media.eme.enabled", false);
+user_pref("dom.gamepad.enabled", false);
+user_pref("dom.webmidi.enabled", false);
+user_pref("gfx.font_rendering.graphite.enabled", false);
 // Links that ask for a new window open in the one there is.
 user_pref("browser.link.open_newwindow", 1);
 user_pref("browser.link.open_newwindow.restriction", 0);

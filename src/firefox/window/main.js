@@ -79,6 +79,8 @@ function left() {
   if (leaving && (here() !== leaving.id || (!page.webProgress.isLoadingDocument && Date.now() - leaving.since > 3000))) leaving = null;
   return !leaving;
 }
+/* An address as it can be shown: without a name and password to log in with. */
+function shown(uri) { try { return Services.io.createExposableURI(uri).spec; } catch (e) { return uri?.spec ?? ""; } }
 const inPage = (name, args) => page.browsingContext.currentWindowGlobal.getActor("Inkwell").sendQuery(name, args);
 
 /* Light pages: scripts are off, but for the sites someone turned them on for.
@@ -94,9 +96,17 @@ function light(uri) {
   const s = Services.prefs.getBoolPref(LIGHT, false) && site(uri);
   return s ? (fullSites().includes(s) ? 2 : 1) : 0;
 }
+/* The page asked its site for something since it was last looked at. */
+let asked = false;
+function withAsked(place) {
+  const more = asked;
+  asked = false;
+  return more ? place.replace(/0$/, "1") : place;
+}
 const onRequest = {
   observe(channel) {
     const { loadInfo, URI } = channel.QueryInterface(Ci.nsIHttpChannel);
+    if (loadInfo?.browsingContext?.top === page.browsingContext) asked = true;
     if (loadInfo?.externalContentPolicyType !== Ci.nsIContentPolicy.TYPE_DOCUMENT || loadInfo.browsingContext !== page.browsingContext) return;
     const allow = light(URI) !== 1;
     if (page.browsingContext.allowJavascript !== allow) page.browsingContext.allowJavascript = allow;
@@ -107,13 +117,13 @@ const commands = {
   /* Loading, whether there is a page to go back to and if it is a light one,
    * address, title, and why it couldn't be shown. */
   state() {
-    if (!left()) return ["1", (page.canGoBack ? "1" : "0") + light(URL.parse(leaving.url)?.URI), leaving.url.slice(0, 2000), "", ""].join("\n");
+    if (!left()) return ["1", (page.canGoBack ? "1" : "0") + light(URL.parse(leaving.url)?.URI), (shown(URL.parse(leaving.url)?.URI) || leaving.url).slice(0, 2000), "", ""].join("\n");
     const at = page.browsingContext.currentWindowGlobal?.documentURI?.spec || "";
     const bad = /^about:(neterror|certerror|blocked)\?(?:.*&)?e=([^&]*)/.exec(at);
     return [
       page.webProgress.isLoadingDocument ? 1 : 0,
       (page.canGoBack ? "1" : "0") + light(page.currentURI),
-      page.currentURI.spec.slice(0, 2000),
+      shown(page.currentURI).slice(0, 2000),
       page.contentTitle.slice(0, 200).replace(/\s+/g, " "),
       bad ? bad[1] + " " + bad[2] : "",
     ].join("\n");
@@ -160,9 +170,9 @@ const commands = {
     const seen = left() && await inPage("look", a);
     if (!seen) return "";
     await IOUtils.write("/dev/shm/page.raw", seen.pixels);
-    return seen.place + " " + seen.width + " " + seen.height;
+    return withAsked(seen.place) + " " + seen.width + " " + seen.height;
   },
-  scroll: a => inPage("scroll", a),
+  async scroll(a) { return withAsked(await inPage("scroll", a)); },
   options: a => inPage("options", a),
   pick: a => inPage("pick", a),
   tap: a => inPage("tap", a),

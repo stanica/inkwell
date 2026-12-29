@@ -270,11 +270,15 @@ static void field_draw(editor *ed, int secret, int shown) {
  * back. With secret set the text is masked and a Show button reveals it.
  * Keys type on the fast A2 waveform, and the field is redrawn in full grey
  * once typing pauses. */
+/* Told 1 as keys start coming, and 0 after 2 seconds without one, for an app
+ * that has something to hold back meanwhile. */
+static void (*typing_hook)(int on);
+
 static int text_entry_run(const char *title, const char *prompt, char *buf, int n, int secret) {
     const rect show_btn = {W - MARGIN - 200, FIELD_Y + FIELD_H + 28, 200, 80};
     const rect field = {MARGIN, FIELD_Y, W - 2 * MARGIN, FIELD_H};
     editor ed;
-    int shown = 0, dirty = 0, stale = 0; /* stale: changed, and not drawn yet */
+    int shown = 0, hooked = 0, dirty = 0, stale = 0; /* stale: changed, and not drawn yet */
     edit_begin(&ed, buf, n, 0);
     kb_shift = kb_sym = 0;
 page:
@@ -298,7 +302,8 @@ page:
         /* On the PW4 the sharper text comes with a flash, which holds up the
          * next key. Under the on-screen keyboard it is left out. */
         int sharper = dirty && !(advanced_display() && kb_visible());
-        event e = input_wait(sharper ? type_pause_ms() : -1);
+        event e = input_wait(sharper ? type_pause_ms() : hooked ? 2000 : -1);
+        if (typing_hook && hooked != (e.type != EV_NONE)) typing_hook(hooked = !hooked);
         if (e.type == EV_NONE) {
             if (sharper) {
                 field_draw(&ed, secret, shown);

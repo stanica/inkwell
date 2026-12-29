@@ -7,6 +7,10 @@ const active = doc => {
 };
 const oneLine = s => (s || "").replace(/\s+/g, " ").trim();
 let select = null;
+/* Whether the page is still waiting for something it asked its site for. */
+function fetching(win) {
+  try { return win.docShell.QueryInterface(Ci.nsIDocumentLoader).loadGroup.requests.hasMoreElements() ? 1 : 0; } catch (e) { return 0; }
+}
 
 const commands = {
   /* scroll, with a picture of what is on the screen then. All in one, as a
@@ -31,14 +35,14 @@ const commands = {
     const root = doc.scrollingElement || doc.documentElement;
     if (root.scrollHeight > win.innerHeight + 2) {
       if (to >= 0) win.scrollTo({ left: 0, top: to, behavior: "instant" });
-      return [0, root.scrollTop, root.scrollHeight].join(" ");
+      return [0, root.scrollTop, root.scrollHeight, fetching(win)].join(" ");
     }
     let e = doc.elementFromPoint(win.innerWidth / 2, win.innerHeight / 2);
     while (e && e !== root && !(e.scrollHeight > e.clientHeight + 20 && e.clientHeight > win.innerHeight / 3 &&
         /auto|scroll/.test(win.getComputedStyle(e).overflowY))) e = e.parentElement;
     const box = e && e !== root;
     if (box && by) e.scrollBy({ top: by, behavior: "instant" });
-    return [box ? 1 : 0, 0, win.innerHeight].join(" ");
+    return [box ? 1 : 0, 0, win.innerHeight, fetching(win)].join(" ");
   },
   /* The choices of the drop-down list at a point, one a line. */
   options(win, doc, [x, y]) {
